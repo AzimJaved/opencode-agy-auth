@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -42,6 +42,16 @@ describe("resolveAgyPath", () => {
     expect(await resolveAgyPath({ OPENCODE_AGY_PATH: p, PATH: "" })).toBe(p);
   });
 
+  it("pins a relative executable or PATH entry to the same canonical file", async () => {
+    const target = await makeExe("real-agy");
+    await symlink(target, path.join(dir, "agy"));
+    const relativeDir = path.relative(process.cwd(), dir);
+    for (const env of [{ OPENCODE_AGY_PATH: path.join(relativeDir, "agy") }, { PATH: relativeDir }]) {
+      expect(await resolveAgyPath(env)).toBe(await realpath(target));
+    }
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: dir })).toBeNull();
+  });
+
   it("falls back to PATH when override is not executable", async () => {
     const bad = await makeExe("bad", 0o644);
     const emptyDir = await mkdtemp(path.join(os.tmpdir(), "agy-empty-"));
@@ -78,7 +88,7 @@ describe("resolveAgyPath", () => {
     const target = await makeExe("real-agy");
     const link = path.join(dir, "agy");
     await symlink(target, link);
-    expect(await resolveAgyPath({ PATH: dir }, "linux")).toBe(link);
+    expect(await resolveAgyPath({ PATH: dir }, "linux")).toBe(await realpath(target));
   });
 
   it("finds agy.exe on win32 via PATH with semicolon delimiter and PATHEXT", async () => {

@@ -299,8 +299,12 @@ export async function registerAgyAcpProvider(
     ...depOverrides,
   };
   Object.defineProperty(deps, "agyPath", {
-    enumerable: true,
-    get: () => depOverrides.agyPath ?? (probe?.status === "ready" ? probe.path : "agy"),
+    enumerable: false,
+    get: () => {
+      if (depOverrides.agyPath !== undefined) return depOverrides.agyPath;
+      if (probe?.status !== "ready") throw probeError(probe, status);
+      return probe.path;
+    },
   });
 
   const registrations: OpenCodeV2Registration[] = [];
@@ -368,7 +372,11 @@ export async function registerAgyAcpProvider(
             debug("tool-timeout", `clamped ${final}`);
           }
         }
-        const modelDeps: AgyAcpDeps = { ...deps, softTimeoutMs: timeout.ms };
+        const modelDeps: AgyAcpDeps = {
+          ...deps,
+          get agyPath() { return deps.agyPath; },
+          softTimeoutMs: timeout.ms,
+        };
         event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, modelDeps) };
       }),
     );

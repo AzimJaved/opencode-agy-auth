@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, constants as fsConstants, stat } from "node:fs/promises";
+import { access, constants as fsConstants, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { MIN_AGY_VERSION, MODELS_EXEC_TIMEOUT_MS } from "./constants";
 import type { AcpModelInfo } from "./process";
@@ -27,14 +27,15 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-async function isExecutable(file: string, platform: NodeJS.Platform): Promise<boolean> {
+async function executablePath(file: string, platform: NodeJS.Platform): Promise<string | null> {
   try {
-    const info = await stat(file);
-    if (!info.isFile()) return false;
-    await access(file, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
-    return true;
+    const resolved = await realpath(file);
+    const info = await stat(resolved);
+    if (!info.isFile()) return null;
+    await access(resolved, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return resolved;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -75,13 +76,14 @@ export async function resolveAgyPath(
 
   const override = env.OPENCODE_AGY_PATH;
   if (override) {
-    if (await isExecutable(override, platform)) return override;
+    const resolved = await executablePath(override, platform);
+    if (resolved) return resolved;
     if (isWin) {
       const lowerOverride = override.toLowerCase();
       if (!exts.some((ext) => lowerOverride.endsWith(ext.toLowerCase()))) {
         for (const ext of exts) {
-          const candidate = `${override}${ext}`;
-          if (await isExecutable(candidate, platform)) return candidate;
+          const candidate = await executablePath(`${override}${ext}`, platform);
+          if (candidate) return candidate;
         }
       }
     }
@@ -92,14 +94,9 @@ export async function resolveAgyPath(
   for (const rawEntry of rawPath.split(delimiter)) {
     const entry = isWin ? rawEntry.replace(/^"|"$/g, "") : rawEntry;
     if (!entry) continue;
-    if (isWin) {
-      for (const ext of exts) {
-        const candidate = path.join(entry, `agy${ext}`);
-        if (await isExecutable(candidate, platform)) return candidate;
-      }
-    } else {
-      const candidate = path.join(entry, "agy");
-      if (await isExecutable(candidate, platform)) return candidate;
+    for (const ext of isWin ? exts : [""]) {
+      const candidate = await executablePath(path.join(entry, `agy${ext}`), platform);
+      if (candidate) return candidate;
     }
   }
 
@@ -108,7 +105,8 @@ export async function resolveAgyPath(
     if (env.LOCALAPPDATA) fallbacks.push(path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"));
     if (env.USERPROFILE) fallbacks.push(path.join(env.USERPROFILE, ".local", "bin", "agy.exe"));
     for (const candidate of fallbacks) {
-      if (await isExecutable(candidate, platform)) return candidate;
+      const resolved = await executablePath(candidate, platform);
+      if (resolved) return resolved;
     }
   }
 

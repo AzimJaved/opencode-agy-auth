@@ -169,7 +169,10 @@ export async function registerAgyAcpProvider(
   const deps: AgyAcpDeps = {
     pool: depOverrides.pool ?? new AgyProcessPool<LiveSession>(),
     store: depOverrides.store ?? new SessionStore(),
-    agyPath: "agy",
+    get agyPath() {
+      if (probe?.status !== "ready") throw probeError(probe, status);
+      return probe.path;
+    },
     cwd: depOverrides.cwd ?? ctx.location?.directory ?? ctx.location?.root ?? process.cwd(),
     env,
     log,
@@ -204,11 +207,6 @@ export async function registerAgyAcpProvider(
     },
     ...depOverrides,
   };
-  Object.defineProperty(deps, "agyPath", {
-    enumerable: true,
-    get: () => depOverrides.agyPath ?? (probe?.status === "ready" ? probe.path : "agy"),
-  });
-
   const handle: AgyAcpRegistration = {
     deps,
     ready: Promise.resolve(),

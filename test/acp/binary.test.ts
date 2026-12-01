@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -39,6 +39,16 @@ describe("resolveAgyPath", () => {
   it("prefers OPENCODE_AGY_PATH when executable", async () => {
     const p = await makeExe("custom-agy");
     expect(await resolveAgyPath({ OPENCODE_AGY_PATH: p, PATH: "" })).toBe(p);
+  });
+
+  it("pins a relative executable or PATH entry to the same canonical file", async () => {
+    const target = await makeExe("real-agy");
+    await symlink(target, path.join(dir, "agy"));
+    const relativeDir = path.relative(process.cwd(), dir);
+    for (const env of [{ OPENCODE_AGY_PATH: path.join(relativeDir, "agy") }, { PATH: relativeDir }]) {
+      expect(await resolveAgyPath(env)).toBe(await realpath(target));
+    }
+    expect(await resolveAgyPath({ OPENCODE_AGY_PATH: dir })).toBeNull();
   });
 
   it("falls back to PATH when override is not executable", async () => {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, constants as fsConstants } from "node:fs/promises";
+import { access, constants as fsConstants, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { MIN_AGY_VERSION } from "./constants";
 import type { AcpModelInfo } from "./process";
@@ -27,12 +27,13 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-async function isExecutable(file: string): Promise<boolean> {
+async function executablePath(file: string): Promise<string | null> {
   try {
-    await access(file, fsConstants.X_OK);
-    return true;
+    const resolved = await realpath(file);
+    await access(resolved, fsConstants.X_OK);
+    return (await stat(resolved)).isFile() ? resolved : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -43,12 +44,12 @@ async function isExecutable(file: string): Promise<boolean> {
 export async function resolveAgyPath(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  const override = env.OPENCODE_AGY_PATH;
-  if (override && (await isExecutable(override))) return override;
+  const override = env.OPENCODE_AGY_PATH && await executablePath(env.OPENCODE_AGY_PATH);
+  if (override) return override;
   for (const entry of (env.PATH ?? "").split(path.delimiter)) {
     if (!entry) continue;
-    const candidate = path.join(entry, "agy");
-    if (await isExecutable(candidate)) return candidate;
+    const candidate = await executablePath(path.join(entry, "agy"));
+    if (candidate) return candidate;
   }
   return null;
 }

@@ -903,7 +903,7 @@ describe("registerAgyAcpProvider: lazy plugin install", () => {
     const reg = await register(ctx, { probe: async () => ({ status: "missing" }), installer });
     await expect(reg.deps.ensurePlugin()).rejects.toMatchObject({ code: "missing" });
     expect(installer).not.toHaveBeenCalled();
-    expect(reg.deps.agyPath).toBe("agy");
+    expect(() => reg.deps.agyPath).toThrow(/not found/i);
   });
 });
 

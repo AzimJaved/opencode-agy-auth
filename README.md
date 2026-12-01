@@ -65,6 +65,8 @@ Pick a method when connecting the `google-agy-acp` provider:
 - **Vertex AI / Agent Platform** (recommended): uses your Application Default Credentials. Nothing is stored by OpenCode.
 - **Google login (personal or Gemini Enterprise / Workspace)**: sign in with `agy login` (or `agy` on older versions) in a terminal, then confirm the external method in OpenCode. The plugin never reads, refreshes or forwards agy's OAuth tokens and never reads the OS keyring.
 
+The provider defaults to agy's personal login only when OpenCode confirms that no connection is selected. If credential lookup fails, the request stops before any prompt is sent.
+
 ### What this provider changes on your machine
 
 - **Global agy plugin.** On first use the provider runs `agy plugin install` and adds the `opencode-bridge` plugin to agy's global plugins in `~/.gemini/config/plugins/`. A one-time notice is shown. Remove it at any time with `agy plugin uninstall opencode-bridge`. The plugin never edits `~/.gemini/config/*` by hand.

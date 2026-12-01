@@ -151,46 +151,6 @@ describe("McpBridge", () => {
     expect(text(unknown)).toContain("nope");
   });
 
-  it("validation_failure_routes_opencode_result_as_late", async () => {
-    const { pending, client } = await setup();
-    pending.expect({ callId: "t1", toolName: "read", input: { path: 5 } });
-    const bad = await client.callTool({ name: "read", arguments: { path: 5 } });
-    expect(bad.isError).toBe(true);
-    expect(text(bad)).toContain("Invalid input");
-    // OpenCode still ran the tool call it was shown: its result is delivered late.
-    expect(pending.resolve("t1", { text: "opencode result", isError: false })).toBe(true);
-    expect(pending.takeLateResults()).toEqual([{ callId: "t1", outcome: { text: "opencode result", isError: false } }]);
-    expect(pending.size).toBe(0);
-
-    pending.expect({ callId: "t2", toolName: "read", input: { path: "b" } });
-    pending.resolve("t2", { text: "fresh", isError: false });
-    const ok = await client.callTool({ name: "read", arguments: { path: "b" } });
-    expect(text(ok)).toBe("fresh");
-  });
-
-  it("validation_failure_does_not_leave_stale_entry_for_fallback", async () => {
-    const { pending, client } = await setup();
-    pending.expect({ callId: "t1", toolName: "read", input: { path: 5 } });
-    await client.callTool({ name: "read", arguments: { path: 5 } });
-    // No entry for the next call: it must not get t1 through the claim fallback.
-    const next = await client.callTool({ name: "read", arguments: { path: "c" } });
-    expect(next.isError).toBe(true);
-    expect(text(next)).toContain("No pending OpenCode tool call");
-  });
-
-  it("validation_failure_after_early_result_queues_it_late", async () => {
-    const onClaim = vi.fn();
-    const pending = new PendingTools({ softTimeoutMs: null, onClaim });
-    pending.expect({ callId: "t1", toolName: "read", input: { path: 5 } });
-    pending.resolve("t1", { text: "early", isError: false });
-    pending.abandon("read", { path: 5 });
-    expect(onClaim).toHaveBeenCalledWith("t1");
-    expect(pending.takeLateResults()).toEqual([{ callId: "t1", outcome: { text: "early", isError: false } }]);
-    expect(pending.size).toBe(0);
-    pending.abandon("read", { path: 5 });
-    expect(onClaim).toHaveBeenCalledTimes(1);
-  });
-
   it("tool_summary_passes_validation_with_strict_schema", async () => {
     const { pending, client } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
@@ -284,6 +244,7 @@ describe("McpBridge resilience", () => {
           $schema: "https://json-schema.org/draft/2020-12/schema",
           type: "object",
           properties: { n: { type: "number" } },
+          unevaluatedProperties: false,
           required: ["n"],
         },
       },
@@ -295,9 +256,11 @@ describe("McpBridge resilience", () => {
     const bad = await client.callTool({ name: "strict", arguments: { n: "x" } });
     expect(bad.isError).toBe(true);
     expect(text(bad)).toContain("strict");
+    expect(bridge.callError("strict", { n: 1 })).toBeUndefined();
+    expect(bridge.callError("strict", { n: 1, extra: true })).toContain("Invalid input");
   });
 
-  it("uncompilable_schema_accepts_any", async () => {
+  it("refuses calls when their schema could not be compiled", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
     const logs: string[] = [];
     const tools: BridgeToolDef[] = [
@@ -310,7 +273,8 @@ describe("McpBridge resilience", () => {
     pending.expect({ callId: "w1", toolName: "weird", input: { a: 5 } });
     pending.resolve("w1", { text: "fine", isError: false });
     const r = await client.callTool({ name: "weird", arguments: { a: 5 } });
-    expect(text(r)).toBe("fine");
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("unsupported");
   });
 
   it("reinitialize_after_client_restart", async () => {
@@ -350,7 +314,7 @@ describe("McpBridge resilience", () => {
 });
 
 describe("PendingTools", () => {
-  it("claim_matches_by_name_in_order", async () => {
+  it("matches concurrent claims by inputs even in reverse order", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
     pending.expect({ callId: "a", toolName: "read", input: { path: "1" } });
     pending.expect({ callId: "b", toolName: "read", input: { path: "2" } });
@@ -367,8 +331,10 @@ describe("PendingTools", () => {
     const second = pending.claim("read", { path: "other2" });
     pending.resolve("c", { text: "C", isError: false });
     pending.resolve("d", { text: "D", isError: false });
-    expect((await first).text).toBe("C");
-    expect((await second).text).toBe("D");
+    expect((await first).isError).toBe(true);
+    expect((await second).isError).toBe(true);
+    expect((await pending.claim("read", { path: "y" })).text).toBe("D");
+    expect((await pending.claim("read", { path: "x" })).text).toBe("C");
   });
 
   it("claim_strips_tool_summary", async () => {
@@ -392,7 +358,7 @@ describe("PendingTools", () => {
     expect((await c).text).toBe("A");
     const n = pending.claim("t", null);
     pending.resolve("b", { text: "B", isError: false });
-    expect((await n).text).toBe("B");
+    expect((await n).isError).toBe(true);
   });
 
   it("resolve of unknown callId returns false", () => {

@@ -474,7 +474,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   }
 
   private async consume(turn: LiveTurn, out: Out): Promise<StepOutcome> {
-    const emitted: string[] = [];
+    let emitted = false;
     for (;;) {
       if (out.closed) return { kind: "detached" };
       while (turn.queue.length > 0) {
@@ -482,10 +482,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         if (ev.kind === "violation") return { kind: "violation", toolName: ev.toolName };
         out.emit(ev.part);
         if (ev.part.type === "text-delta" || ev.part.type === "tool-call") turn.answered = true;
-        if (ev.bridgeCallId) emitted.push(ev.bridgeCallId);
+        if (ev.bridgeCallId) emitted = true;
       }
       if (turn.aborted !== undefined) return { kind: "aborted" };
-      if (emitted.length > 0 && (turn.settled || emitted.every((id) => turn.parked.has(id)))) {
+      if (emitted) {
         out.emit(...(turn.settled ? turn.mapper.finish() : turn.mapper.flush()));
         return { kind: "tool-calls" };
       }

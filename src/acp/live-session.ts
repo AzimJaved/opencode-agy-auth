@@ -18,7 +18,7 @@ import {
   type PromptResult,
 } from "./process";
 import type { SessionRecord, SessionStore } from "./session-sync";
-import { StreamMapper, classifyToolCall } from "./stream-map";
+import { StreamMapper } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
 export interface AgyAuth {
@@ -76,7 +76,6 @@ class Signal {
 export class LiveTurn {
   readonly queue: TurnEvent[] = [];
   readonly mapper = new StreamMapper();
-  readonly parked = new Set<string>();
   readonly signal = new Signal();
   settled?: { result?: PromptResult; error?: unknown };
   aborted?: unknown;
@@ -124,7 +123,6 @@ export class LiveSession implements PoolEntry {
   record?: SessionRecord;
   /** True while the current agy session was resumed from the store (it already holds the history). */
   resumed = false;
-  readonly claimed = new Set<string>();
   readonly callOrder: string[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
   private readonly deadListeners: Array<() => void> = [];
@@ -154,10 +152,8 @@ export class LiveSession implements PoolEntry {
       const detail = error instanceof Error ? error.message : String(error);
       throw new AgyAcpError("plugin_install", `agy plugin install failed: ${detail}`);
     }
-    let live: LiveSession | undefined;
     const pending = new PendingTools({
       softTimeoutMs: deps.softTimeoutMs ?? MCP_SOFT_TIMEOUT_MS,
-      onClaim: (id) => live?.markClaimed(id),
     });
     const bridge = await McpBridge.start({
       tools: config.tools,
@@ -179,7 +175,7 @@ export class LiveSession implements PoolEntry {
         authMethod: config.auth.method,
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
       });
-      live = new LiveSession(proc, bridge, pending, config, deps.log);
+      const live = new LiveSession(proc, bridge, pending, config, deps.log);
       const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
@@ -241,21 +237,10 @@ export class LiveSession implements PoolEntry {
     const id = req.toolCall?.toolCallId;
     const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed && classifyToolCall(toolCall).kind === "bridge" && !this.config.sideCall) {
-      // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
-      // Side-call bridges refuse calls themselves, so nothing waits on OpenCode.
-      this.turn?.parked.add(id);
-      this.turn?.signal.fire();
-    } else if (!allowed) {
+    if (!allowed) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
     return response;
-  }
-
-  private markClaimed(id: string): void {
-    this.claimed.add(id);
-    this.turn?.parked.add(id);
-    this.turn?.signal.fire();
   }
 
   startTurn(blocks: AcpContentBlock[]): LiveTurn {
@@ -269,18 +254,19 @@ export class LiveSession implements PoolEntry {
       }
       if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
       const ev = turn.mapper.map(u);
-      if (ev.bridgeCall && this.config.sideCall) {
-        // Refused by the side-call bridge: never surface it to OpenCode as a tool call.
-        ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
-        ev.bridgeCall = undefined;
-      }
-      if (ev.bridgeCall) {
-        this.pending.expect(ev.bridgeCall);
-        this.callOrder.push(ev.bridgeCall.callId);
-      }
       for (const part of ev.parts) {
-        const isBridge = part.type === "tool-call" && part.toolCallId === ev.bridgeCall?.callId;
-        turn.queue.push(isBridge ? { kind: "part", part, bridgeCallId: part.toolCallId } : { kind: "part", part });
+        const call = ev.bridgeCall;
+        if (call && part.type === "tool-call" && part.toolCallId === call.callId) {
+          // An ACP announcement is not an execution request. Only expose it once
+          // the authenticated MCP call confirms the same tool and arguments.
+          if (!this.bridge.callError(call.toolName, call.input)) {
+            this.pending.expect(call, () => {
+              this.callOrder.push(call.callId);
+              turn.queue.push({ kind: "part", part, bridgeCallId: call.callId });
+              turn.signal.fire();
+            });
+          }
+        } else turn.queue.push({ kind: "part", part });
       }
       if (ev.violation) {
         turn.queue.push({ kind: "violation", toolName: ev.violation.toolName });
@@ -298,6 +284,7 @@ export class LiveSession implements PoolEntry {
     );
     void turn.done.finally(() => {
       unsubscribe();
+      this.pending.discardUnclaimed();
       turn.signal.fire();
     });
     return turn;

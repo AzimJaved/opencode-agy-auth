@@ -274,7 +274,24 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.messageHashes).toHaveLength(3);
   });
 
-  it("emits concurrent bridge calls in one step and resolves them in issue order", async () => {
+  it("does not expose missing, invalid or mismatched calls to the host", async () => {
+    const h = harness([INIT, AUTH, NEW, {
+      expect: "session/prompt", callMcps: [
+        { tool: "missing", args: {} },
+        { tool: "read", args: { path: 123 } },
+        { tool: "read", args: { path: "a" }, mcpArgs: { path: "b" } },
+      ], notifyAfter: [chunk("no calls succeeded")], reply: END,
+    }]);
+    const parts = await run(h, opts([user("go")], { tools: [READ_TOOL] }));
+    expect(parts.some((p) => p.type === "tool-call")).toBe(false);
+    expect(bridgeTexts(h)).toEqual([
+      expect.stringContaining("Unknown"), expect.stringContaining("Invalid input"), expect.stringContaining("No pending"),
+    ]);
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    expect(h.deps.pool.get("ses-1")!.pending.size).toBe(0);
+  });
+
+  it("delivers results for concurrent bridge calls to their respective requests", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -288,37 +305,22 @@ describe("AgyAcpLanguageModel", () => {
         reply: END,
       },
     ]);
-    const first = await run(h, opts([user("read both")], { tools: [READ_TOOL] }));
-    expect(first.filter((p) => p.type === "tool-call").map((p: any) => p.toolCallId)).toEqual(["t1", "t2"]);
-    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
-
-    const live = h.deps.pool.get("ses-1")!;
-    const resolve = vi.spyOn(live.pending, "resolve");
-    const second = await run(
-      h,
-      opts(
-        [
-          user("read both"),
-          {
-            role: "assistant",
-            content: [
-              { type: "tool-call", toolCallId: "t1", toolName: "read", input: { path: "a" } },
-              { type: "tool-call", toolCallId: "t2", toolName: "read", input: { path: "b" } },
-            ],
-          },
-          {
-            role: "tool",
-            content: [
-              { type: "tool-result", toolCallId: "t2", toolName: "read", output: { type: "text", value: "B" } },
-              { type: "tool-result", toolCallId: "t1", toolName: "read", output: { type: "text", value: "A" } },
-            ],
-          },
-        ],
-        { tools: [READ_TOOL] },
-      ),
-    );
-    expect(resolve.mock.calls.map((c) => c[0])).toEqual(["t1", "t2"]);
-    expect(finishOf(second).finishReason.unified).toBe("stop");
+    const history = [user("read both")];
+    const seen: string[] = [];
+    for (let step = 0; step < 3; step++) {
+      const parts = await run(h, opts([...history], { tools: [READ_TOOL] }));
+      if (finishOf(parts).finishReason.unified === "stop") break;
+      const calls = parts.filter(p => p.type === "tool-call");
+      expect(calls.length).toBeGreaterThan(0);
+      history.push({ role: "assistant", content: calls.map(c => ({
+        type: "tool-call", toolCallId: c.toolCallId, toolName: c.toolName, input: JSON.parse(c.input),
+      })) });
+      for (const c of calls.reverse()) {
+        seen.push(c.toolCallId);
+        history.push(toolResult(c.toolCallId, JSON.parse(c.input).path.toUpperCase()));
+      }
+    }
+    expect(seen.sort()).toEqual(["t1", "t2"]);
     expect(bridgeTexts(h).sort()).toEqual(["A", "B"]);
   });
 
@@ -436,7 +438,6 @@ describe("AgyAcpLanguageModel", () => {
     const first = await run(h, opts(history, { tools: [READ_TOOL], abortSignal: ac.signal }));
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
     const live = h.deps.pool.get("ses-1")!;
-    await waitFor(() => live.claimed.has("t1"));
 
     ac.abort();
     await waitFor(() => h.recv("session/cancel").length === 1);
@@ -1043,7 +1044,6 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
-    await waitFor(() => h.deps.pool.get("ses-1")!.claimed.has("t1"));
     const parts = await run(h, opts([...history, assistantCall("t1", { path: "a" }), user("never mind")], { tools: [READ_TOOL] }));
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.recv("session/cancel")).toHaveLength(1);
@@ -1065,7 +1065,6 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
     const first = h.deps.pool.get("ses-1")!;
-    await waitFor(() => first.claimed.has("t1"));
     writeFileSync(
       path.join(h.dir, "scenario.json"),
       JSON.stringify([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("fresh")], reply: END }]),
@@ -1089,7 +1088,6 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     const history = [user("read a")];
     await run(h, opts(history, { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
-    await waitFor(() => live.claimed.has("t1"));
 
     const ac = new AbortController();
     const pending = run(

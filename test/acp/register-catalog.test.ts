@@ -1,8 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
-import { ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
+import { groupModels, ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
+
+it("keeps the plain model as default and only offers levels actually discovered", () => {
+  const [opus, hydrogen, other] = groupModels([
+    { modelId: "opus-thinking", name: "Opus (Thinking)" }, { modelId: "opus", name: "Opus" },
+    { modelId: "hydrogen-xhigh", name: "Hydrogen (XHigh)" }, { modelId: "hydrogen-low", name: "Hydrogen (Low)" },
+    { modelId: "unrelated" },
+  ]);
+  expect(opus).toEqual({ modelId: "opus", name: "Opus", defaultId: "opus", variants: new Map([["thinking", "opus-thinking"]]) });
+  expect(hydrogen).toMatchObject({ modelId: "hydrogen", name: "Hydrogen", defaultId: "hydrogen-low" });
+  expect([...hydrogen!.variants.keys()]).toEqual(["low", "xhigh"]);
+  expect(other!.variants.size).toBe(0);
+});
 
 describe("ModelRegistry", () => {
   it("list() is empty initially", () => {

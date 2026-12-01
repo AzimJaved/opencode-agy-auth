@@ -232,10 +232,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(listModels).toHaveBeenCalledWith("/usr/bin/agy", expect.anything());
     expect(rec.reload).toHaveBeenCalledTimes(1);
     await rec.apply();
-    expect(modelIds(rec)).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
   });
 
   it("setup waits for the first agy models discovery so the catalog is filled", async () => {
@@ -246,10 +243,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       );
     await register(ctx, { listModels, modelsStartupWaitMs: 5000 });
     await rec.apply();
-    expect(modelIds(rec)).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
   });
 
   it("setup waits at most modelsStartupWaitMs for agy models, then logs and continues", async () => {
@@ -267,7 +261,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     finish({ models: MODELS, recognized: true });
     await reg.modelsReady;
     await rec.apply();
-    expect(rec.models.size).toBe(2);
+    expect(rec.models.size).toBe(1);
   });
 
   it.each([
@@ -422,7 +416,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       useDefault();
       await reg.deps.auth();
       await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
-      expect(await ids(rec)).toEqual(["m-high", "m-low"]);
+      expect(await ids(rec)).toEqual(["m"]);
       expect(log.mock.calls.filter((c) => c[0] === "warn" && /agy models failed/.test(c[1]))).toHaveLength(2);
     });
 
@@ -442,7 +436,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       useDefault();
       await reg.deps.auth();
       await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
-      expect(await ids(rec)).toEqual(["m-high", "m-low"]);
+      expect(await ids(rec)).toEqual(["m"]);
     });
 
     it("a list from session/new counts as working", async () => {
@@ -504,13 +498,10 @@ describe("registerAgyAcpProvider: catalog", () => {
     reg.deps.onModels!(MODELS);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(1));
     await rec.apply();
-    expect([...rec.models.values()].map((m) => [m.id, m.name])).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
     for (const m of rec.models.values()) {
       expect(m.providerID).toBe(AGY_ACP_PROVIDER_ID);
-      expect(m.variants).toEqual([]);
+      expect(m.variants.map((v: any) => v.id)).toEqual(["low", "high"]);
       expect(m.cost.length).toBeGreaterThan(0);
       for (const c of m.cost) expect([c.input, c.output]).toEqual([0, 0]);
     }
@@ -528,7 +519,8 @@ describe("registerAgyAcpProvider: catalog", () => {
     reg.deps.onModels!([MODELS[0]!]);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
     await rec.apply();
-    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`]);
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m`]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m`).variants.map((v: any) => v.id)).toEqual(["high"]);
     expect(rec.reload).toHaveBeenCalledTimes(2);
   });
 
@@ -605,7 +597,28 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(rec.reload.mock.calls.map((c) => c[0]).sort()).toEqual(["model", "provider"]);
     await rec.apply();
     expect(rec.providers.get(AGY_ACP_PROVIDER_ID).activation).toBe("auto");
-    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`, `${AGY_ACP_PROVIDER_ID}/m-low`]);
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m`]);
+  });
+
+  it("uses the variant's exact agy ID and changes sessions when effort changes", async () => {
+    const models = ["xhigh", "low", "high"].map(e => ({ modelId: `gemini-demo-${e}` }));
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} },
+      { ...NEW, reply: { ...NEW.reply, models: { availableModels: models, currentModelId: "other" } } },
+      { expect: "session/set_model", reply: {} }, PROMPT_OK]);
+    const { ctx, rec } = fakeCtx();
+    const reg = await register(ctx, { probe: async () => ready(agy.path), env: agy.env, listModels: async () => ({ models, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+    const model = await languageModel(rec, "gemini-demo");
+    const variants = rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-demo`).variants;
+    for (const variant of [undefined, variants.find((v: any) => v.id === "xhigh")]) {
+      const request = turn();
+      const parts = await collect((await model.doStream({ ...request, headers: { ...request.headers, ...variant?.headers } })).stream);
+      expect(parts.filter(p => p.type === "error")).toEqual([]);
+    }
+    expect(agy.entries().filter(e => e.message?.method === "session/set_model").map(e => e.message.params.modelId))
+      .toEqual(["gemini-demo-high", "gemini-demo-xhigh"]);
+    expect(agy.entries().some(e => e.message?.method === "session/resume")).toBe(false);
   });
 });
 

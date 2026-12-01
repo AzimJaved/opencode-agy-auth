@@ -42,6 +42,7 @@ export const CANCELLED_TEXT = "Cancelled by user";
 
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-opencode-request-kind";
+export const EFFORT_HEADER = "x-opencode-agy-effort";
 
 export function agyAcpDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const base = env.XDG_DATA_HOME || path.join(env.HOME || os.homedir(), ".local/share");

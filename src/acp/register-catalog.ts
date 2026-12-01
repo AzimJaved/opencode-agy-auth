@@ -1,10 +1,42 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { AGY_ACP_PROVIDER_ID } from "./constants";
+import { AGY_ACP_PROVIDER_ID, EFFORT_HEADER } from "./constants";
 import type { AcpModelInfo } from "./process";
 
 
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
+
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "thinking"];
+
+export interface CatalogModel extends AcpModelInfo {
+  defaultId: string;
+  variants: Map<string, string>;
+}
+
+/** Present effort-suffixed agy IDs as variants, retaining exact IDs for ACP. */
+export function groupModels(models: AcpModelInfo[]): CatalogModel[] {
+  const groups = new Map<string, AcpModelInfo[]>();
+  for (const model of models) {
+    const split = model.modelId.lastIndexOf("-");
+    const id = split > 0 && EFFORTS.includes(model.modelId.slice(split + 1)) ? model.modelId.slice(0, split) : model.modelId;
+    const group = groups.get(id);
+    if (group) group.push(model);
+    else groups.set(id, [model]);
+  }
+  return Array.from(groups, ([id, members]) => {
+    const plain = members.find(m => m.modelId === id);
+    const variants = new Map<string, string>();
+    for (const effort of EFFORTS) {
+      const member = members.find(m => m.modelId === `${id}-${effort}`);
+      if (member) variants.set(effort, member.modelId);
+    }
+    const defaultId = plain?.modelId ?? variants.get("high") ?? variants.values().next().value;
+    const selected = members.find(m => m.modelId === defaultId)!;
+    const effort = selected.modelId.slice(id.length + 1);
+    const name = plain ? plain.name : selected.name?.replace(new RegExp(`\\s+(?:\\(${effort}\\)|${effort})$`, "i"), "");
+    return { modelId: id, name, defaultId: selected.modelId, variants };
+  });
+}
 
 /**
  * `aisdk:` package URL of the placeholder module. The bundle ships it as
@@ -72,12 +104,7 @@ export function applyProviderRecord(p: any, pkg: string): void {
   p.description = "Google Antigravity models through the local agy CLI (Agent Client Protocol)";
 }
 
-/**
- * Mutates an OpenCode model record. No variants: agy model ids already carry the
- * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
- * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
- */
-export function applyModelRecord(m: any, model: AcpModelInfo): void {
+export function applyModelRecord(m: any, model: CatalogModel): void {
   m.id = model.modelId;
   m.modelID = model.modelId;
   m.providerID = AGY_ACP_PROVIDER_ID;
@@ -86,7 +113,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.capabilities = { tools: true, input: ["text", "image"], output: ["text"] };
   m.limit = { context: 1_048_576, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
-  m.variants = [];
+  m.variants = Array.from(model.variants.keys(), id => ({ id, headers: { [EFFORT_HEADER]: id } }));
   m.status = "active";
   m.enabled = true;
 }
@@ -95,7 +122,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
 export function registerCatalog(ctx: any, pkg: string, models: () => AcpModelInfo[]): void {
   const provider = (editor: any) => editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
   const model = (editor: any) => {
-    for (const info of models()) editor?.update?.(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+    for (const info of groupModels(models())) editor?.update?.(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
   };
   if (ctx.provider?.transform && ctx.model?.transform) {
     ctx.provider.transform(provider);

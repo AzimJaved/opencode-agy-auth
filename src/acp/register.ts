@@ -6,7 +6,7 @@ import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
 import { publishStatus, registerIntegration, resolveAuth, statusFromProbe, type AgyAcpStatus } from "./register-auth";
-import { ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
+import { groupModels, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
 import { SessionStore } from "./session-sync";
 
 export type { AgyAcpStatus } from "./register-auth";
@@ -235,7 +235,9 @@ export async function registerAgyAcpProvider(
 
   const sdkRegistration = await ctx.aisdk?.hook("sdk", (event: any) => {
     if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
-    event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, deps) };
+    event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(
+      modelId, deps, groupModels(registry.list()).find(m => m.modelId === modelId),
+    ) };
   });
 
   ctx.session.hook(

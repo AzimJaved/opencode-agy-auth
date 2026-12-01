@@ -8,11 +8,12 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, KIND_HEADER, SESSION_HEADER } from "./constants";
+import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, EFFORT_HEADER, KIND_HEADER, SESSION_HEADER } from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
+import type { CatalogModel } from "./register-catalog";
 import { lockSession, waitBounded } from "./session-lock";
 import { decideSync, fingerprintOf, hashMessage, renderToolIndex, type SyncDecision } from "./session-sync";
 import { mapStopReason, mapUsage } from "./stream-map";
@@ -92,6 +93,7 @@ export const EMPTY_REPLY_TEXT =
   "agy ended the turn without an answer (thinking only, no text or tool call). Retry the request.";
 
 interface CallContext {
+  modelId: string;
   key: string | undefined;
   kind: string | undefined;
   system: string;
@@ -103,7 +105,7 @@ function headerValue(headers: Record<string, string | undefined> | undefined, na
   return undefined;
 }
 
-function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning[]; ctx: CallContext } {
+function prepareCall(o: LanguageModelV3CallOptions, modelId: string): { warnings: SharedV3Warning[]; ctx: CallContext } {
   const warnings: SharedV3Warning[] = [];
   for (const setting of UNSUPPORTED_SETTINGS) {
     if (o[setting] !== undefined) warnings.push({ type: "unsupported", feature: setting });
@@ -125,7 +127,7 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
   const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
-  return { warnings, ctx: { key, kind, system, tools } };
+  return { warnings, ctx: { key, kind, system, tools, modelId } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -150,10 +152,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   constructor(
     readonly modelId: string,
     private readonly deps: AgyAcpDeps,
+    private readonly catalogModel?: CatalogModel,
   ) {}
 
   async doStream(o: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<Part> }> {
-    const { warnings, ctx } = prepareCall(o);
+    const effort = headerValue(o.headers, EFFORT_HEADER);
+    const target = effort ? this.catalogModel?.variants.get(effort) : this.catalogModel?.defaultId ?? this.modelId;
+    if (!target) throw new Error(`Unknown thinking variant "${effort}" for ${this.modelId}`);
+    const { warnings, ctx } = prepareCall(o, target);
     let out!: Out;
     const stream = new ReadableStream<Part>({
       start: (controller) => {
@@ -220,7 +226,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return {
       cwd: this.deps.cwd,
       ...(append ? { systemPromptAppend: append } : {}),
-      modelId: this.modelId,
+      modelId: ctx.modelId,
     };
   }
 
@@ -256,7 +262,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
     const { deps } = this;
     const auth = await deps.auth();
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, this.modelId);
+    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, ctx.modelId);
     if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);

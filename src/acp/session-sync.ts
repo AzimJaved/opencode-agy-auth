@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { AGY_PLUGIN_VERSION } from "./agy-plugin";
 import { MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import { toolSignature } from "./tool-signature";
@@ -141,6 +142,7 @@ export function fingerprintOf(
 ): string {
   return sha256(
     canonicalJson({
+      agentVersion: AGY_PLUGIN_VERSION,
       system,
       tools: sortTools(tools),
       authMethod: auth.method,

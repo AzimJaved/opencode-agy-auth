@@ -349,6 +349,13 @@ Spike: `session/new`, two prompts, kill the `agy acp` process, start a new one, 
 - Google's prompt cache survives the restart: the prompt after `session/resume` reported `cachedReadTokens` 7690 of about 9960 input tokens, the same as a second prompt in the same process (7571). The first prompt of a fresh session reports 0.
 - `usage_update` carries `used` (tokens in the session context) and `size` (1048576 for `gemini-3.8-flash-high`). A prompt's `usage` is a per-prompt total, reported once in the `session/prompt` result.
 
+## Reader-free bridge agent (2026-12-01)
+
+With an explicit `tools: []`, `enable_mcp_tools: true`, and tool arguments described in `session/new`'s system prompt, the agent can use the bridge without reading schema files. The earlier `read_file` caveat above applies to the older agent template.
+
+- **OpenCode 2.4.2 + agy 1.5.10 and 1.5.17:** ran the built plugin in a scratch workspace with two files containing independent random markers. OpenCode allowed `read` on one file and denied it on the other. On each version the host recorded one completed `read` and one `Permission denied: read`. The answer contained the allowed marker; the denied marker did not appear in the run output.
+- **Native reader check, both versions:** with a connected echo-only bridge, the agent reported `read_file` unavailable without emitting a tool call or returning a scratch file's marker. On 1.5.17 a control agent with `tools: [read_file]` returned the marker. The reader-free case is covered by `test/acp/live.test.ts`.
+
 ## Per-step UserInput truncation limit (agy 1.5.21)
 
 Observed via `AGY_ACP_DEBUG=1` on compaction side calls in OpenCode 2.4.3 and verified in the `agy` 1.5.21 binary (`TrajectoryChatConverter.getMaxTokensForStep` -> `truncateStringToTokenLimit` with `EstimateTokenCounter` at `3.0` bytes/token):

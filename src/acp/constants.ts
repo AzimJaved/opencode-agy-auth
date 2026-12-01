@@ -80,7 +80,3 @@ export function agyAcpDataDir(
       : env.XDG_DATA_HOME || path.join(env.HOME || os.homedir(), ".local/share");
   return path.join(base, "opencode", "agy-acp");
 }
-
-export function agyMcpSchemaDir(home: string = os.homedir()): string {
-  return path.join(home, ".gemini", "antigravity-cli", "mcp", BRIDGE_SERVER_NAME);
-}

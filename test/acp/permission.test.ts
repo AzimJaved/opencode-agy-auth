@@ -64,10 +64,9 @@ describe("decidePermission", () => {
     mkdirSync(path.dirname(shellOut), { recursive: true });
     writeFileSync(toolOut, "x");
     writeFileSync(shellOut, "1\n");
-    const env = { XDG_DATA_HOME: data };
     try {
       for (const file of [toolOut, shellOut]) {
-        const r = decidePermission(req({ toolCallId: "r1", name: "read_file", rawInput: { Path: file } }), env);
+        const r = decidePermission(req({ toolCallId: "r1", name: "read_file", rawInput: { Path: file } }));
         expect(r).toEqual({ response: { outcome: { outcome: "selected", optionId: "deny" } }, allowed: false });
       }
     } finally {

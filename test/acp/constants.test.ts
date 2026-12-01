@@ -15,7 +15,6 @@ import {
   MIN_TOOL_TIMEOUT_MS,
   SIDE_POOL_KEY,
   agyAcpDataDir,
-  agyMcpSchemaDir,
 } from "../../src/acp/constants";
 import os from "node:os";
 import path from "node:path";
@@ -67,8 +66,4 @@ describe("acp constants", () => {
     expect(agyAcpDataDir({}, "win32")).toBe(join(os.homedir(), ".local", "share"));
   });
 
-  it("resolves the mcp schema dir", () => {
-    expect(agyMcpSchemaDir("/h")).toMatch(/\/\.gemini\/antigravity-cli\/mcp\/opencode-bridge_bridge$/);
-    expect(agyMcpSchemaDir()).toContain(os.homedir());
-  });
 });

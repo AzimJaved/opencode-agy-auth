@@ -110,15 +110,14 @@ describe("renderCheckpoint / renderToolIndex", () => {
   });
 
   it("tool index lists tools and bridge name", () => {
-    const out = renderToolIndex([
-      { name: "alpha", description: "First line\nsecond", inputSchema: {} },
+    const tools = [
+      { name: "alpha", description: "First line\nsecond", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
       { name: "beta", inputSchema: {} },
-    ]);
+    ];
+    const out = renderToolIndex(tools);
     expect(out).toContain("call_mcp_tool");
     expect(out).toContain("opencode-bridge_bridge");
-    expect(out).toContain("- alpha: First line");
-    expect(out).not.toContain("second");
-    expect(out.match(/beta/g)).toHaveLength(1);
+    expect(out.split("\n").slice(1).map((line) => JSON.parse(line))).toEqual(tools);
     expect(renderToolIndex([])).toBe("");
   });
 });

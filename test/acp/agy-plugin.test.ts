@@ -104,7 +104,7 @@ describe("template", () => {
       const v = rest.join(":").trim();
       if (v === "true") front[k] = true;
       else if (v === "false") front[k] = false;
-      else if (v.startsWith("[")) front[k] = v.slice(1, -1).split(",").map((s) => s.trim());
+      else if (v.startsWith("[")) front[k] = JSON.parse(v);
       else front[k] = v;
     }
     expect(front).toMatchObject({
@@ -112,7 +112,7 @@ describe("template", () => {
       mainAgent: true,
       subagent: false,
       enable_mcp_tools: true,
-      tools: ["read_file"],
+      tools: [],
     });
     expect(match![2]).toContain("call_mcp_tool");
     expect(match![2]).toContain("opencode-bridge_bridge");

@@ -159,7 +159,7 @@ describe("builtins", () => {
   it("falls back to rawOutput string, then JSON, then empty", () => {
     const run = (extra: Record<string, unknown>) => {
       const m = new StreamMapper();
-      m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+      m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_resource" });
       return (m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", ...extra } as any)
         .parts[0] as any).result;
     };
@@ -170,7 +170,7 @@ describe("builtins", () => {
 
   it("marks failed results as errors", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_resource" });
     const ev = m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "failed", rawOutput: "boom" });
     expect((ev.parts[0] as any).isError).toBe(true);
     expect((ev.parts[0] as any).result).toBe("boom");
@@ -178,14 +178,14 @@ describe("builtins", () => {
 
   it("emits nothing for in-progress or unknown-id updates", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_resource" });
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "in_progress" }).parts).toEqual([]);
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "zz", status: "completed" }).parts).toEqual([]);
   });
 
   it("closes provider calls agy never finished when the turn ends", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_resource" });
     m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "list_resources" });
     m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "ok" });
     m.map(msg("done"));
@@ -204,14 +204,14 @@ describe("builtins", () => {
 
   it("keeps provider calls open on a plain flush", () => {
     const m = new StreamMapper();
-    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_resource" });
     expect(m.flush()).toEqual([]);
     expect((m.finish()[0] as any).toolCallId).toBe("b");
   });
 
   it("does not duplicate a re-sent builtin tool_call", () => {
     const m = new StreamMapper();
-    const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" };
+    const tc: AcpSessionUpdate = { sessionUpdate: "tool_call", toolCallId: "b", name: "read_resource" };
     m.map(tc);
     expect(m.map(tc).parts).toEqual([]);
   });
@@ -252,7 +252,7 @@ describe("foreign MCP servers", () => {
 });
 
 describe("violations", () => {
-  it.each(["run_command", "write_file", undefined])("rejects %s", (name) => {
+  it.each(["read_file", "run_command", "write_file", undefined])("rejects %s", (name) => {
     const m = new StreamMapper();
     m.map(msg("x"));
     const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "v", name });

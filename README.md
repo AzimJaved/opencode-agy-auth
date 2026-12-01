@@ -41,8 +41,8 @@ Pick a method when connecting the `google-agy-acp` provider:
 ### What this provider changes on your machine
 
 - **Global agy plugin.** On first use the provider runs `agy plugin install` and adds the `opencode-bridge` plugin to agy's global plugins in `~/.gemini/config/plugins/`. A one-time notice is shown. Remove it at any time with `agy plugin uninstall opencode-bridge`. The plugin never edits `~/.gemini/config/*` by hand.
-- **`read_file` is not sandboxed.** agy's own `read_file` can read any file your user can read, including files outside the workspace, without a permission prompt. It is read-only and appears in OpenCode as a provider-executed call. Other agy built-ins (`write_file`, `run_command` and so on) are rejected.
-- **Shared schema cache.** agy caches tool schemas in `~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/`, shared by all sessions. Concurrent sessions with different tool sets can see each other's schemas; calls to a tool the session does not have are rejected by the bridge.
+- **File reads use OpenCode permissions.** The shipped agent disables agy's native `read_file`. It uses OpenCode's read tool for workspace files, saved tool and shell output, and files outside the workspace. OpenCode decides whether to allow, ask, or deny each read.
+- **Tool schemas.** The provider includes each advertised tool's input schema in the session prompt. agy still caches schemas in `~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/`, but the agent does not need to read that directory.
 - **Other MCP servers are blocked.** MCP servers from other agy plugins are blocked by permission rejection.
 - **Long tool runs.** agy times MCP calls out at 180 s. OpenCode tools that run longer than 170 s return "still running" to agy, and the result is delivered with the next message.
 - **Process lifetime.** agy child processes are not killed when the plugin unloads (the v2 setup hook has no disposer), but they exit after 5 minutes idle or when OpenCode exits.

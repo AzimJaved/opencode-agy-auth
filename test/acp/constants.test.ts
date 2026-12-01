@@ -9,7 +9,6 @@ import {
   MCP_HARD_TIMEOUT_MS,
   MCP_SOFT_TIMEOUT_MS,
   agyAcpDataDir,
-  agyMcpSchemaDir,
 } from "../../src/acp/constants";
 import os from "node:os";
 
@@ -26,9 +25,8 @@ describe("acp constants", () => {
     expect(MCP_SOFT_TIMEOUT_MS).toBeLessThan(MCP_HARD_TIMEOUT_MS);
   });
 
-  it("allows exactly four builtins", () => {
-    expect(ALLOWED_BUILTINS.size).toBe(4);
-    expect(ALLOWED_BUILTINS.has("call_mcp_tool")).toBe(false);
+  it("allows only resource and task builtins", () => {
+    expect(ALLOWED_BUILTINS).toEqual(new Set(["list_resources", "read_resource", "manage_task"]));
   });
 
   it("resolves data dir from XDG_DATA_HOME", () => {
@@ -38,10 +36,5 @@ describe("acp constants", () => {
   it("falls back to HOME then os.homedir for data dir", () => {
     expect(agyAcpDataDir({ HOME: "/h" })).toBe("/h/.local/share/opencode/agy-acp");
     expect(agyAcpDataDir({})).toBe(`${os.homedir()}/.local/share/opencode/agy-acp`);
-  });
-
-  it("resolves the mcp schema dir", () => {
-    expect(agyMcpSchemaDir("/h")).toMatch(/\/\.gemini\/antigravity-cli\/mcp\/opencode-bridge_bridge$/);
-    expect(agyMcpSchemaDir()).toContain(os.homedir());
   });
 });

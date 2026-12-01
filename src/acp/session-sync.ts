@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { agyAcpDataDir } from "./constants";
+import { AGY_PLUGIN_VERSION } from "./agy-plugin";
+import { BRIDGE_SERVER_NAME, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock } from "./process";
 
@@ -122,6 +123,7 @@ export function fingerprintOf(
   const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return sha256(
     canonicalJson({
+      agentVersion: AGY_PLUGIN_VERSION,
       system,
       tools: sorted,
       authMethod: auth.method,
@@ -133,13 +135,9 @@ export function fingerprintOf(
 
 export function renderToolIndex(tools: BridgeToolDef[]): string {
   if (tools.length === 0) return "";
-  const lines = tools.map((t) => {
-    const first = (t.description ?? "").split("\n")[0]?.trim() ?? "";
-    return first ? `- ${t.name}: ${first}` : `- ${t.name}`;
-  });
   return [
-    "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. Available tools:",
-    ...lines,
+    `OpenCode tools are available through call_mcp_tool with ServerName ${BRIDGE_SERVER_NAME}. Use name as ToolName and supply Arguments matching inputSchema:`,
+    ...tools.map(({ name, description, inputSchema }) => JSON.stringify({ name, description, inputSchema })),
   ].join("\n");
 }
 

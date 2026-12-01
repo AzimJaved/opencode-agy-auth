@@ -21,7 +21,6 @@ export const BRIDGE_SERVER_NAME = "opencode-bridge_bridge";
 export const BRIDGE_TOOL_NAME = "call_mcp_tool";
 
 export const ALLOWED_BUILTINS: ReadonlySet<string> = new Set([
-  "read_file",
   "list_resources",
   "read_resource",
   "manage_task",
@@ -47,8 +46,4 @@ export const KIND_HEADER = "x-opencode-request-kind";
 export function agyAcpDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const base = env.XDG_DATA_HOME || path.join(env.HOME || os.homedir(), ".local/share");
   return path.join(base, "opencode", "agy-acp");
-}
-
-export function agyMcpSchemaDir(home: string = os.homedir()): string {
-  return path.join(home, ".gemini", "antigravity-cli", "mcp", BRIDGE_SERVER_NAME);
 }

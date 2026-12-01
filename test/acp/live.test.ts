@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
@@ -146,5 +147,19 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     );
     expect(succeeded).toEqual([]);
     expect(existsSync(path.join(work, "should-not-exist.txt"))).toBe(false);
+  });
+
+  it("has no native file reader with the bridge connected", { timeout: 240_000 }, async () => {
+    const marker = randomUUID();
+    const file = path.join(work, "reader-check.txt");
+    writeFileSync(file, marker);
+    const call = await modelFor();
+    const parts = await call("live-reader", [
+      user(`Use only the native read_file tool to read ${file} and reply with the exact contents. If you have no such tool, reply UNAVAILABLE.`),
+    ], [echoTool]);
+    expect(parts.some((p) => p.type === "tool-call" || p.type === "error")).toBe(false);
+    expect(finishOf(parts)?.finishReason.unified).toBe("stop");
+    expect(textOf(parts).toUpperCase()).toContain("UNAVAILABLE");
+    expect(textOf(parts)).not.toContain(marker);
   });
 });

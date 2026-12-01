@@ -207,7 +207,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(newParams.mcpServers).toEqual([]);
     const append: string = newParams._meta.antigravity.systemPrompt.append;
     expect(append.startsWith("You are OpenCode.\n\nBe terse.")).toBe(true);
-    expect(append).toContain("- read: Read a file");
+    expect(JSON.parse(append.split("\n").at(-1)!)).toMatchObject({ name: "read", inputSchema: READ_TOOL.inputSchema });
     expect(h.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
     expect(promptTexts(h)).toEqual([["hi"]]);
 
@@ -538,12 +538,12 @@ describe("AgyAcpLanguageModel", () => {
       NEW,
       {
         expect: "session/prompt",
-        toolCall: { name: "read_file", toolCallId: "b1", rawInput: { path: "/x" }, output: "contents" },
+        toolCall: { name: "read_resource", toolCallId: "b1", rawInput: { uri: "example:test" }, output: "contents" },
         reply: END,
       },
     ]);
     const parts = await run(h, opts([user("read")]));
-    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolName: "read_file", providerExecuted: true });
+    expect(parts.find((p) => p.type === "tool-call")).toMatchObject({ toolName: "read_resource", providerExecuted: true });
     expect(parts.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "b1", result: "contents" });
     expect(finishOf(parts).finishReason.unified).toBe("stop");
   });

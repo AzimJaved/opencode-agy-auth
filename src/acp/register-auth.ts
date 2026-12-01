@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { OpenCodeV2PluginContext } from "./types";
 import type { AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
-import { classifyAgyError } from "./errors";
+import { AgyAcpError, classifyAgyError } from "./errors";
 import type { AgyAuthMethod } from "./process";
 import { AGY_ACP_PROVIDER_NAME } from "./register-catalog";
 
@@ -77,24 +77,26 @@ export interface ResolvedAuth {
 /** Reads the active OpenCode connection. No connection means agy's own Google login. */
 export async function resolveAuth(ctx: OpenCodeV2PluginContext): Promise<ResolvedAuth> {
   const api = ctx.integration?.connection;
+  const failure = () => new AgyAcpError("auth_required", "Cannot resolve the selected OpenCode credential for google-agy-acp. Check the provider connection.");
+  if (!api?.active) throw failure();
   let connection: any;
   let credential: any;
   try {
-    connection = await api?.active?.(AGY_ACP_PROVIDER_ID);
-    if (connection) credential = await api?.resolve?.(connection);
+    connection = await api.active(AGY_ACP_PROVIDER_ID);
+    if (connection == null) return { identity: "none", connection, method: "oauth-personal" };
+    credential = await api.resolve?.(connection);
   } catch {
-    connection = undefined;
-    credential = undefined;
+    throw failure();
   }
-  const identity = connection ? `${connection.type}:${connection.id ?? connection.name}` : "none";
-  if (credential?.type === "key" && typeof credential.key === "string") {
+  const identity = `${connection.type}:${connection.id ?? connection.name}`;
+  if (credential?.type === "key" && typeof credential.key === "string" && credential.key.trim()) {
     const keyId = createHash("sha256").update(credential.key).digest("hex").slice(0, 16);
     return { identity: `${identity}#key:${keyId}`, connection, method: "gemini-api-key", apiKey: credential.key };
   }
   if (credential?.type === "external" && EXTERNAL_IDS.has(credential.methodID)) {
     return { identity, connection, method: credential.methodID as AgyAuthMethod };
   }
-  return { identity, connection, method: "oauth-personal" };
+  throw failure();
 }
 
 export function statusFromProbe(probe: AgyProbe): AgyAcpStatus {

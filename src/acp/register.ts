@@ -149,9 +149,11 @@ export async function registerAgyAcpProvider(
       await setModels(gen, []);
       return;
     }
-    const auth = await resolveAuth(ctx);
-    const fallback = (): AcpModelInfo[] => lastGood.get(auth.identity) ?? [];
+    let identity: string | undefined;
+    const fallback = (): AcpModelInfo[] => identity === undefined ? [] : lastGood.get(identity) ?? [];
     try {
+      const auth = await resolveAuth(ctx);
+      identity = auth.identity;
       const authEnv = applyAgyAuthEnv(env, { authMethod: auth.method, ...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }) });
       const result = await listModels(probe.path, authEnv);
       if (!result.recognized) {

@@ -704,24 +704,32 @@ describe("registerAgyAcpProvider: integration and auth", () => {
     expect((await reg.deps.auth()).apiKey).toBeUndefined();
 
     credential = { type: "external", methodID: "bogus" };
-    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    await expect(reg.deps.auth()).rejects.toMatchObject({ code: "auth_required" });
     credential = { type: "oauth", access: "a" };
-    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    await expect(reg.deps.auth()).rejects.toMatchObject({ code: "auth_required" });
+    credential = undefined;
+    await expect(reg.deps.auth()).rejects.toMatchObject({ code: "auth_required" });
   });
 
-  it("treats a failing connection lookup as no credential", async () => {
-    const { ctx } = fakeCtx();
-    ctx.integration.connection.active = async () => {
+  it.each(["active", "resolve"])("does not discover models or start a prompt when connection.%s fails", async (method) => {
+    const { ctx, rec } = fakeCtx();
+    active = { type: "credential", id: "c1" };
+    ctx.integration.connection[method] = async () => {
       throw new Error("boom");
     };
-    const reg = await register(ctx);
-    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    const listModels = vi.fn();
+    const ensurePlugin = vi.fn();
+    await register(ctx, { listModels, ensurePlugin });
+    const parts = await collect((await (await languageModel(rec)).doStream(turn())).stream);
+    expect(parts).toContainEqual({ type: "error", error: expect.objectContaining({ code: "auth_required" }) });
+    expect(listModels).not.toHaveBeenCalled();
+    expect(ensurePlugin).not.toHaveBeenCalled();
   });
 
-  it("works without a connection API", async () => {
+  it("cannot confirm a personal-login fallback without a connection API", async () => {
     const { ctx } = fakeCtx({ noConnection: true });
     const reg = await register(ctx, { probe: async () => ({ status: "missing" }) });
-    expect((await reg.deps.auth()).method).toBe("oauth-personal");
+    await expect(reg.deps.auth()).rejects.toMatchObject({ code: "auth_required" });
     expect(reg.status().status).toBe("missing");
   });
 

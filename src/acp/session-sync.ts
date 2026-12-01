@@ -2,8 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { BRIDGE_SERVER_NAME, MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import { AGY_PLUGIN_VERSION } from "./agy-plugin";
-import { MAX_PROMPT_BYTES, BRIDGE_SERVER_NAME, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock } from "./process";
 

@@ -262,9 +262,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
+      let decision = decideSync(record, o.prompt, fingerprint);
       // Resume only a cleanly finished agy session: an interrupted turn may have left partial state.
       const resumeId =
-        record?.fingerprint === fingerprint && !record.interrupted ? record.agySessionId : undefined;
+        record && !record.interrupted && decision.kind !== "changed" ? record.agySessionId : undefined;
       const acquired = await waitBounded(
         deps.pool.acquire(key, fingerprint, () => {
           created = true;
@@ -286,8 +287,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const live = acquired.value;
       // A new process holds no history unless it resumed the stored agy session: replay everything
       // (unless the config changed, which decideSync reports).
-      const fresh = created && !live.resumed && record?.fingerprint === fingerprint;
-      const decision = decideSync(fresh ? undefined : record, o.prompt, fingerprint);
+      if (created && !live.resumed && (decision.kind === "continue" || decision.kind === "catch-up")) {
+        decision = decideSync(undefined, o.prompt, fingerprint);
+      }
 
       const previous = live.turn;
       if (previous && (decision.kind !== "continue" || decision.blocks.length > 0)) {

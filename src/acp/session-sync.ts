@@ -90,9 +90,8 @@ function toCanonical(v: unknown): unknown {
   if (v instanceof URL) return v.toString();
   if (Array.isArray(v)) return v.map(toCanonical);
   if (v && typeof v === "object") {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(v).sort()) {
-      if (key === "providerOptions") continue;
       const val = (v as Record<string, unknown>)[key];
       if (val === undefined) continue;
       out[key] = toCanonical(val);
@@ -111,7 +110,9 @@ function sha256(s: string): string {
 }
 
 export function hashMessage(m: LanguageModelV3Message): string {
-  return sha256(canonicalJson({ role: m.role, content: m.content }));
+  // SDK metadata is irrelevant, but keys inside tool arguments/results are user data.
+  const content = typeof m.content === "string" ? m.content : m.content.map(({ providerOptions: _ignored, ...part }) => part);
+  return sha256(canonicalJson({ role: m.role, content }));
 }
 
 export function fingerprintOf(

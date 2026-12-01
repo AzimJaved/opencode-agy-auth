@@ -971,6 +971,24 @@ describe("AgyAcpLanguageModel", () => {
     expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s1");
   });
 
+  it.each([
+    ["edited", [user("keep"), user("replacement")]],
+    ["shortened", [user("keep")]],
+  ] as const)("never resumes %s history after the child exits", async (_case, current) => {
+    const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
+    await run(h, opts([user("keep"), user("removed marker")]));
+    await h.deps.pool.get("ses-1")!.proc.dispose();
+    writeFileSync(path.join(h.dir, "scenario.json"), JSON.stringify([
+      INIT, AUTH, { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", notify: [chunk("ok", "agent_message_chunk", "s2")], reply: END },
+    ]));
+    const parts = await run(h, opts([...current]));
+    expect(errorsOf(parts)).toEqual([]);
+    expect(h.recv("session/resume")).toEqual([]);
+    expect(h.recv("session/prompt")[1].message.params.sessionId).toBe("s2");
+    expect(promptTexts(h)[1].join("\n")).not.toContain("removed marker");
+  });
+
   it("opens a new session and replays history when resume fails", async () => {
     const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];

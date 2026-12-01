@@ -62,6 +62,16 @@ describe("hashMessage / fingerprintOf", () => {
     expect(m1).toBe(m2);
   });
 
+  it("counts edits to tool payload fields even when their names resemble SDK metadata", () => {
+    const result = (value: string): LanguageModelV3Message => ({
+      role: "tool", content: [{
+        type: "tool-result", toolCallId: "t", toolName: "read",
+        output: { type: "json", value: { providerOptions: value } },
+      }],
+    });
+    expect(hashMessage(result("previous"))).not.toBe(hashMessage(result("edited")));
+  });
+
   it("fingerprint depends on each input and sorts tools", () => {
     const t1 = { name: "a", inputSchema: {} };
     const t2 = { name: "b", inputSchema: {} };

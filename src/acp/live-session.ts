@@ -205,7 +205,13 @@ export class LiveSession implements PoolEntry {
 
   /** Opens a new agy session (closing the current one, if any). */
   async openSession(): Promise<AcpModelInfo[]> {
-    if (this.agySessionId) await this.proc.closeSession(this.agySessionId);
+    if (this.agySessionId) {
+      await this.proc.closeSession(this.agySessionId);
+      this.pending.rejectAll(CANCELLED_TEXT);
+      this.pending.takeLateResults();
+      this.callOrder.length = 0;
+      this.toolCalls.clear();
+    }
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.record = undefined;

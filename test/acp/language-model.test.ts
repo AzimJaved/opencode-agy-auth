@@ -1527,6 +1527,24 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/prompt")).toHaveLength(2);
   });
 
+  it("does not expose missing, invalid or mismatched calls to the host", async () => {
+    const h = harness([INIT, AUTH, NEW, {
+      expect: "session/prompt", callMcps: [
+        { tool: "missing", args: {} },
+        { tool: "read", args: { path: 123 } },
+        { tool: "read", args: { path: "a" }, mcpArgs: { path: "b" } },
+      ], notifyAfter: [chunk("no calls succeeded")], reply: END,
+    }]);
+    const parts = await run(h, opts([user("go")], { tools: [READ_TOOL] }));
+    expect(parts.some((p) => p.type === "tool-call")).toBe(false);
+    expect(bridgeTexts(h)).toHaveLength(3);
+    expect(bridgeTexts(h)).toEqual(expect.arrayContaining([
+      expect.stringContaining("Unknown"), expect.stringContaining("Invalid input"), expect.stringContaining("No pending"),
+    ]));
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+    expect(h.deps.pool.get("ses-1")!.pending.size).toBe(0);
+  });
+
   it("unblocks a parallel batch when one bridge call parks and siblings fail before parking", async () => {
     const bridgeToolCall = (toolCallId: string, pathArg: string, status?: string) =>
       toolUpdate({

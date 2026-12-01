@@ -149,7 +149,7 @@ async function runCallMcps(sessionId, calls) {
   await Promise.all(
     prepared.map(async ({ callMcp, toolCallId, args }, i) => {
       if (choices[i] === "allow") {
-        const rawOutput = await bridgeCall("tools/call", { name: callMcp.tool, arguments: args });
+        const rawOutput = await bridgeCall("tools/call", { name: callMcp.tool, arguments: callMcp.mcpArgs ?? args });
         sessionUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput });
       } else {
         sessionUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "failed" });

@@ -26,7 +26,7 @@ import {
   type PromptResult,
 } from "./process";
 import type { SessionRecord, SessionStore } from "./session-sync";
-import { StreamMapper, classifyToolCall, mapUsage } from "./stream-map";
+import { StreamMapper, mapUsage } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
 export interface AgyAuth {
@@ -98,7 +98,7 @@ export class LiveTurn {
   readonly queue: TurnEvent[] = [];
   readonly mapper: StreamMapper;
   readonly parked = new Set<string>();
-  /** Bridge `tool-call` parts held until agy parks them via permission or MCP claim. */
+  /** Bridge `tool-call` parts held until the authenticated MCP call claims them. */
   readonly pendingBridgeParts = new Map<string, LanguageModelV3StreamPart>();
   readonly signal = new Signal();
   settled?: { result?: PromptResult; error?: unknown };
@@ -463,10 +463,7 @@ export class LiveSession implements PoolEntry {
       return { outcome: { outcome: "cancelled" } };
     }
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed && classifyToolCall(toolCall).kind === "bridge") {
-      // Bridge calls wait on OpenCode; nothing else is allowed.
-      this.parkBridgeCall(id);
-    } else if (!allowed) {
+    if (!allowed) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
     return response;
@@ -530,8 +527,10 @@ export class LiveSession implements PoolEntry {
       const ev = turn.mapper.map(u);
       const terminalOnArrival =
         u.sessionUpdate === "tool_call" && (u.status === "failed" || u.status === "completed");
-      if (ev.bridgeCall && (this.config.sideCall || terminalOnArrival)) {
-        // Side calls have no bridge, and already-terminal tool_call updates will never park.
+      if (ev.bridgeCall && (
+        !this.bridge || terminalOnArrival || this.bridge.callError(ev.bridgeCall.toolName, ev.bridgeCall.input)
+      )) {
+        // Only valid announcements with a bridge can be claimed by an MCP request.
         ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
         ev.bridgeCall = undefined;
       }
@@ -557,9 +556,6 @@ export class LiveSession implements PoolEntry {
     const cleanupOnSettle = () => {
       for (const id of [...turn.pendingBridgeParts.keys()]) {
         this.dropUnparkedBridgeCall(turn, id);
-      }
-      for (const id of turn.parked) {
-        this.pending.abandonById(id);
       }
     };
     turn.done = this.proc.prompt(sessionId, blocks).then(

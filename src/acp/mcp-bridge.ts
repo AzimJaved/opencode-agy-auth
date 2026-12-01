@@ -2,10 +2,13 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Ajv, type ValidateFunction } from "ajv";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { STILL_RUNNING_TEXT } from "./constants";
+import { stripToolSummary } from "./stream-map";
 import { toolSignature } from "./tool-signature";
 
 export type JSONSchema7 = Record<string, unknown>;
@@ -26,16 +29,6 @@ export interface BridgeCall {
 export type ToolImage = { data: string; mimeType: string };
 /** An OpenCode tool result as agy sees it: text plus optional base64 images. */
 export type ToolOutcome = { text: string; isError: boolean; images?: ToolImage[] };
-
-const TOOL_SUMMARY_KEY = "toolSummary";
-
-function stripToolSummary(input: unknown): unknown {
-  if (input && typeof input === "object" && !Array.isArray(input) && TOOL_SUMMARY_KEY in input) {
-    const { [TOOL_SUMMARY_KEY]: _omit, ...rest } = input as Record<string, unknown>;
-    return rest;
-  }
-  return input;
-}
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -90,16 +83,13 @@ export class PendingTools {
     });
   }
 
-  /** First unclaimed entry for `toolName` with equal input, else the first unclaimed one for `toolName`. */
+  /** Match ACP and MCP by exact normalized input, FIFO for identical calls. */
   private find(toolName: string, input: unknown): Entry | undefined {
     const canon = canonical(stripToolSummary(input));
-    let fallback: Entry | undefined;
     for (const entry of this.entries.values()) {
       if (entry.claimed || entry.toolName !== toolName) continue;
       if (entry.canon === canon) return entry;
-      fallback ??= entry;
     }
-    return fallback;
   }
 
   claim(toolName: string, input: unknown): Promise<ToolOutcome> {
@@ -125,40 +115,6 @@ export class PendingTools {
         }, ms);
       }
     });
-  }
-
-  /**
-   * agy's call was refused before reaching OpenCode (invalid input), but OpenCode
-   * already saw the tool call and may still run it. Claims the matching entry as
-   * soft-timed-out, so OpenCode's result is delivered later as a late result and
-   * the entry can never be handed to another call.
-   */
-  abandon(toolName: string, input: unknown): void {
-    const entry = this.find(toolName, input);
-    if (!entry) return;
-    this.opts.onClaim?.(entry.callId);
-    this.abandonEntry(entry);
-  }
-
-  /**
-   * Marks an unclaimed call as soft-timed-out by id when agy settles the turn
-   * after parking it via permission without ever invoking the MCP bridge.
-   */
-  abandonById(callId: string): boolean {
-    const entry = this.entries.get(callId);
-    if (!entry || entry.claimed) return false;
-    this.abandonEntry(entry);
-    return true;
-  }
-
-  private abandonEntry(entry: Entry): void {
-    entry.claimed = true;
-    if (entry.early) {
-      this.entries.delete(entry.callId);
-      this.late.push({ callId: entry.callId, outcome: entry.early });
-      return;
-    }
-    entry.timedOut = true;
   }
 
   /** Removes an expected call that agy abandoned before ever parking or claiming it. */
@@ -229,6 +185,7 @@ export class McpBridge {
 
   private constructor(
     readonly token: string,
+    readonly callError: (name: string, input: unknown) => string | undefined,
     private readonly makePair: (onList: () => void) => { mcp: Server; transport: StreamableHTTPServerTransport },
     private readonly log: ((msg: string) => void) | undefined,
   ) {
@@ -241,20 +198,37 @@ export class McpBridge {
     log?: (msg: string) => void;
   }): Promise<McpBridge> {
     const { tools, pending, log } = opts;
-    const ajv = new Ajv({ strict: false, allErrors: true });
+    const options = { strict: false, strictSchema: true, addUsedSchema: false, ownProperties: true, allErrors: true };
+    const ajv = addFormats(new Ajv(options));
+    const draft2020 = addFormats(new Ajv2020(options));
     const validators = new Map<string, ValidateFunction>();
     for (const tool of tools) {
       try {
-        const { $schema: _ignored, ...schema } = tool.inputSchema;
-        validators.set(tool.name, ajv.compile(schema));
+        const schema = tool.inputSchema;
+        const compiler = schema.$schema === "https://json-schema.org/draft/2020-12/schema" ? draft2020 : ajv;
+        const validate = compiler.compile(schema);
+        if ("$async" in validate) throw new Error("async schemas are not supported");
+        validators.set(tool.name, validate);
       } catch (error) {
         log?.(
-          `schema for tool ${tool.name} could not be compiled, accepting any input: ${
+          `schema for tool ${tool.name} could not be compiled, refusing calls: ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
       }
     }
+
+    const callError = (name: string, input: unknown): string | undefined => {
+      const validate = validators.get(name);
+      if (!validate) return `Unknown or unsupported OpenCode tool: ${name}`;
+      if (!input || typeof input !== "object" || Array.isArray(input) || !validate(input)) {
+        const detail = ajv.errorsText(validate.errors);
+        log?.(`invalid input for ${name}: ${detail}`);
+        const sig = toolSignature(tools.find((t) => t.name === name)!);
+        const hint = sig === name ? "" : `. Expected arguments: ${sig}`;
+        return `Invalid input for OpenCode tool ${name}: ${detail}${hint}`;
+      }
+    };
 
     const makePair = (onList: () => void) => {
       const mcp = new Server({ name: "opencode-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
@@ -274,17 +248,9 @@ export class McpBridge {
       });
       mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         const name = request.params.name;
-        if (!tools.some((t) => t.name === name)) return errorResult(`Unknown OpenCode tool: ${name}`);
         const input = stripToolSummary(request.params.arguments ?? {});
-        const validate = validators.get(name);
-        if (validate && !validate(input)) {
-          const detail = ajv.errorsText(validate.errors);
-          log?.(`invalid input for ${name}: ${detail}`);
-          pending.abandon(name, input);
-          const sig = toolSignature(tools.find((t) => t.name === name)!);
-          const hint = sig === name ? "" : `. Expected arguments: ${sig}`;
-          return errorResult(`Invalid input for OpenCode tool ${name}: ${detail}${hint}`);
-        }
+        const error = callError(name, input);
+        if (error) return errorResult(error);
         const outcome = await pending.claim(name, input);
         return {
           content: [
@@ -298,7 +264,7 @@ export class McpBridge {
     };
 
     const token = randomBytes(32).toString("hex");
-    const bridge = new McpBridge(token, makePair, log);
+    const bridge = new McpBridge(token, callError, makePair, log);
     await bridge.current.mcp.connect(bridge.current.transport);
     bridge.http = createServer((req, res) => {
       void bridge.handle(req, res);

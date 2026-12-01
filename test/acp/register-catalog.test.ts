@@ -4,11 +4,24 @@ import {
   applyModelRecord,
   applyProviderRecord,
   DEFAULT_CONTEXT_LIMIT,
+  groupModels,
   ModelRegistry,
   registerCatalog,
 } from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
+
+it("keeps the plain model as default and only offers levels actually discovered", () => {
+  const [opus, hydrogen, other] = groupModels([
+    { modelId: "opus-thinking", name: "Opus (Thinking)" }, { modelId: "opus", name: "Opus" },
+    { modelId: "hydrogen-xhigh", name: "Hydrogen (XHigh)" }, { modelId: "hydrogen-low", name: "Hydrogen (Low)" },
+    { modelId: "unrelated" },
+  ]);
+  expect(opus).toEqual({ modelId: "opus", name: "Opus", defaultId: "opus", variants: new Map([["thinking", "opus-thinking"]]) });
+  expect(hydrogen).toMatchObject({ modelId: "hydrogen", name: "Hydrogen", defaultId: "hydrogen-low" });
+  expect([...hydrogen!.variants.keys()]).toEqual(["low", "xhigh"]);
+  expect(other!.variants.size).toBe(0);
+});
 
 describe("ModelRegistry", () => {
   it("list() is empty initially", () => {
@@ -246,7 +259,7 @@ describe("applyProviderRecord", () => {
 describe("applyModelRecord", () => {
   it("sets capabilities.temperature to false and defaults limit.context to DEFAULT_CONTEXT_LIMIT", () => {
     const record: any = {};
-    applyModelRecord(record, { modelId: "gemini-4-neon-high", name: "Gemini 4" });
+    applyModelRecord(record, groupModels([{ modelId: "gemini-4-neon-high", name: "Gemini 4" }])[0]!);
     expect(DEFAULT_CONTEXT_LIMIT).toBe(1_048_576);
     expect(record.capabilities).toEqual({
       tools: true,
@@ -259,7 +272,7 @@ describe("applyModelRecord", () => {
 
   it("uses model.contextLimit when provided", () => {
     const record: any = {};
-    applyModelRecord(record, { modelId: "claude-sonnet-4-6", name: "Claude", contextLimit: 1_000_000 });
+    applyModelRecord(record, groupModels([{ modelId: "claude-sonnet-4-6", name: "Claude", contextLimit: 1_000_000 }])[0]!);
     expect(record.capabilities).toEqual({
       tools: true,
       temperature: false,

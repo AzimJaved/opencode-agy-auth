@@ -40,7 +40,7 @@ When a new `agy` release lands (`https://github.com/google-antigravity/antigravi
 7. **Implement** any adjustments from steps 2-6, with tests, before bumping.
 8. **Release config**: set `.release-please-config.json` `"release-as"` to the new agy version. Do **not** touch `.release-please-manifest.json`.
 9. **Dependencies**: invoke the `dependency-upgrade` skill; run `npm outdated`, upgrade, then `npm test`. `@ai-sdk/provider` is pinned to an exact version (`npm ls @ai-sdk/provider` must show one copy). Keep `package.json` ranges at the installed version (`^1.19.6`, not `^1.19.5`, when 1.19.6 is installed).
-10. **Models**: none to register; the provider lists exactly what `agy --output-format stream-json models` returns at runtime.
+10. **Models**: discovery is dynamic from `agy --output-format stream-json models`; group thinking-level IDs as OpenCode variants, routing each variant to its exact discovered ACP ID.
 11. **ACP gating checks**: the `opencode` agent must still expose only the allowed built-ins plus the bridge tool, and a blocked bridge call must still fail after 3 minutes (180 s MCP timeout). Check that the `opencode` agent (`tools: []`) still lists no `read_file`, and whether a denied built-in still fails its sibling calls and ends the turn with `end_turn` (`language-model.ts` sends one follow-up prompt per step to recover). Update `MIN_AGY_VERSION` in `src/acp/constants.ts` if the minimum moves, record results in `docs/acp-spike-findings.md`, and run `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`.
 12. **Verify**: `npm install && npm run test:coverage && npm run typecheck && npm run build && npm run smoke:node-import`.
 

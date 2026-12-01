@@ -67,6 +67,7 @@ export const CANCELLED_TEXT = "Cancelled by user";
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-opencode-request-kind";
 export const FORK_HEADER = "x-opencode-agy-fork-source";
+export const EFFORT_HEADER = "x-opencode-agy-effort";
 
 export function agyAcpDataDir(
   env: NodeJS.ProcessEnv = process.env,

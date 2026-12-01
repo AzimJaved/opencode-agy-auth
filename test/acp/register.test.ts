@@ -241,10 +241,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(listModels).toHaveBeenCalledWith("/usr/bin/agy", expect.anything());
     expect(rec.reload).toHaveBeenCalledTimes(1);
     await rec.apply();
-    expect(modelIds(rec)).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
   });
 
   it("setup waits for the first agy models discovery so the catalog is filled", async () => {
@@ -255,10 +252,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       );
     await register(ctx, { listModels, modelsStartupWaitMs: 5000 });
     await rec.apply();
-    expect(modelIds(rec)).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
   });
 
   it("setup waits at most modelsStartupWaitMs for agy models, then logs and continues", async () => {
@@ -276,7 +270,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     finish({ models: MODELS, recognized: true });
     await reg.modelsReady;
     await rec.apply();
-    expect(rec.models.size).toBe(2);
+    expect(rec.models.size).toBe(1);
   });
 
   it.each([
@@ -431,7 +425,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       useDefault();
       await reg.deps.auth();
       await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
-      expect(await ids(rec)).toEqual(["m-high", "m-low"]);
+      expect(await ids(rec)).toEqual(["m"]);
       expect(log.mock.calls.filter((c) => c[0] === "warn" && /agy models failed/.test(c[1]))).toHaveLength(2);
     });
 
@@ -451,7 +445,7 @@ describe("registerAgyAcpProvider: catalog", () => {
       useDefault();
       await reg.deps.auth();
       await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
-      expect(await ids(rec)).toEqual(["m-high", "m-low"]);
+      expect(await ids(rec)).toEqual(["m"]);
     });
 
     it("a list from session/new counts as working", async () => {
@@ -513,13 +507,10 @@ describe("registerAgyAcpProvider: catalog", () => {
     reg.deps.onModels!(MODELS);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(1));
     await rec.apply();
-    expect([...rec.models.values()].map((m) => [m.id, m.name])).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
     for (const m of rec.models.values()) {
       expect(m.providerID).toBe(AGY_ACP_PROVIDER_ID);
-      expect(m.variants).toEqual([]);
+      expect(m.variants.map((v: any) => v.id)).toEqual(["low", "high"]);
       expect(m.cost.length).toBeGreaterThan(0);
       for (const c of m.cost) expect([c.input, c.output]).toEqual([0, 0]);
     }
@@ -537,7 +528,8 @@ describe("registerAgyAcpProvider: catalog", () => {
     reg.deps.onModels!([MODELS[0]!]);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
     await rec.apply();
-    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`]);
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m`]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m`).variants.map((v: any) => v.id)).toEqual(["high"]);
     expect(rec.reload).toHaveBeenCalledTimes(2);
   });
 
@@ -554,10 +546,7 @@ describe("registerAgyAcpProvider: catalog", () => {
 
     expect(rec.reload).toHaveBeenCalledTimes(1);
     await rec.apply();
-    expect(modelIds(rec)).toEqual([
-      ["m-high", "Model High"],
-      ["m-low", "Model Low"],
-    ]);
+    expect(modelIds(rec)).toEqual([["m", "Model"]]);
   });
 
   it("ignores a discovery that finishes after dispose", async () => {
@@ -633,7 +622,35 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(rec.reload.mock.calls.map((c) => c[0])).toEqual(["provider", "model"]);
     await rec.apply();
     expect(rec.providers.get(AGY_ACP_PROVIDER_ID).activation).toBe("auto");
-    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m-high`, `${AGY_ACP_PROVIDER_ID}/m-low`]);
+    expect([...rec.models.keys()]).toEqual([`${AGY_ACP_PROVIDER_ID}/m`]);
+  });
+
+  it("uses the variant's exact agy ID and keeps the session when effort changes", async () => {
+    const models = ["xhigh", "low", "high"].map(e => ({ modelId: `gemini-demo-${e}` }));
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} },
+      { ...NEW, reply: { ...NEW.reply, models: { availableModels: models, currentModelId: "other" } } },
+      { expect: "session/set_model", reply: {} }, PROMPT_OK,
+      { expect: "session/set_model", reply: {} }, PROMPT_OK]);
+    const { ctx, rec } = fakeCtx();
+    const reg = await register(ctx, { probe: async () => ready(agy.path), env: agy.env, listModels: async () => ({ models, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+    const model = await languageModel(rec, "gemini-demo");
+    const variants = rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-demo`).variants;
+    const request = turn();
+    const first = await collect((await model.doStream(request)).stream);
+    expect(first.filter(p => p.type === "error")).toEqual([]);
+    const variant = variants.find((v: any) => v.id === "xhigh");
+    const second = await collect((await model.doStream({
+      ...request,
+      headers: { ...request.headers, ...variant.headers },
+      prompt: [...request.prompt, { role: "user", content: [{ type: "text", text: "again" }] }],
+    })).stream);
+    expect(second.filter(p => p.type === "error")).toEqual([]);
+    expect(agy.entries().filter(e => e.message?.method === "session/set_model").map(e => e.message.params.modelId))
+      .toEqual(["gemini-demo-high", "gemini-demo-xhigh"]);
+    expect(agy.entries().some(e => e.message?.method === "session/resume")).toBe(false);
+    expect(agy.entries().filter(e => e.message?.method === "session/new")).toHaveLength(1);
   });
 
   it("awaits provider.reload before model.reload on split catalog hooks", async () => {
@@ -679,14 +696,14 @@ describe("registerAgyAcpProvider: catalog", () => {
     };
 
     await rec.apply(applyPreClaudeCaps);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-4-neon-high`).limit.context).toBe(1_048_576);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`).limit.context).toBe(432_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-4-neon`).limit.context).toBe(1_048_576);
 
     // Even after agy reports usage_update.size = 1_000_000, pre-plugin caps still apply and survive model.transform.
     reg.deps.onContextLimit!("claude-opus-5-5-high", 1_000_000);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(4));
     await rec.apply(applyPreClaudeCaps);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`).limit.context).toBe(432_000);
   });
 
   it("advertises capabilities.temperature = false, syncs per-model context limit on onContextLimit, and ignores updates after dispose", async () => {
@@ -697,18 +714,14 @@ describe("registerAgyAcpProvider: catalog", () => {
     expect(rec.reload).toHaveBeenCalledTimes(1);
 
     await rec.apply();
-    const mHigh = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`);
-    const mLow = rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`);
-    expect(mHigh.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] });
-    expect(mLow.capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] });
-    expect(mHigh.limit.context).toBe(1_048_576);
-    expect(mLow.limit.context).toBe(1_048_576);
+    const model = () => rec.models.get(`${AGY_ACP_PROVIDER_ID}/m`);
+    expect(model().capabilities).toEqual({ tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] });
+    expect(model().limit.context).toBe(1_048_576);
 
     reg.deps.onContextLimit!("m-low", 1_000_000);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
     await rec.apply();
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`).limit.context).toBe(1_000_000);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`).limit.context).toBe(1_048_576);
+    expect(model().limit.context).toBe(1_000_000);
 
     // Subsequent onModels without contextLimit preserves the learned limit without reloading.
     reg.deps.onModels!(MODELS);
@@ -716,7 +729,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     await Promise.resolve();
     expect(rec.reload).toHaveBeenCalledTimes(2);
     await rec.apply();
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-low`).limit.context).toBe(1_000_000);
+    expect(model().limit.context).toBe(1_000_000);
 
     // Ignored after dispose().
     await reg.dispose();
@@ -725,7 +738,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     await Promise.resolve();
     expect(rec.reload).toHaveBeenCalledTimes(2);
     await rec.apply();
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/m-high`).limit.context).toBe(1_048_576);
+    expect(model().limit.context).toBe(1_000_000);
   });
 
   it("syncs context limit end-to-end when agy emits usage_update during a turn", async () => {

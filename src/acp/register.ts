@@ -22,7 +22,7 @@ import {
   statusFromProbe,
   type AgyAcpStatus,
 } from "./register-auth";
-import { isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
+import { groupModels, isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
 import { SessionStore } from "./session-sync";
 
 export type { AgyAcpStatus } from "./register-auth";
@@ -379,7 +379,11 @@ export async function registerAgyAcpProvider(
           get agyPath() { return deps.agyPath; },
           softTimeoutMs: timeout.ms,
         };
-        event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, modelDeps) };
+        event.sdk = {
+          languageModel: (modelId: string) => new AgyAcpLanguageModel(
+            modelId, modelDeps, groupModels(registry.list()).find((model) => model.modelId === modelId),
+          ),
+        };
       }),
     );
 

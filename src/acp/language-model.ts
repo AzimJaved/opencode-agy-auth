@@ -11,6 +11,7 @@ import type {
 import {
   AGY_ACP_PROVIDER_ID,
   CANCEL_SETTLE_TIMEOUT_MS,
+  EFFORT_HEADER,
   FORK_HEADER,
   KIND_HEADER,
   SESSION_HEADER,
@@ -20,6 +21,7 @@ import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
+import type { CatalogModel } from "./register-catalog";
 import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
 import {
@@ -117,6 +119,7 @@ export const EMPTY_REPLY_TEXT =
   "agy ended the turn without an answer (thinking only, no text or tool call). Retry the request.";
 
 interface CallContext {
+  modelId: string;
   key: string | undefined;
   sourceSessionId: string | undefined;
   forkSourceKey: string | undefined;
@@ -134,7 +137,7 @@ function headerValue(headers: Record<string, string | undefined> | undefined, na
   return undefined;
 }
 
-function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning[]; ctx: CallContext } {
+function prepareCall(o: LanguageModelV3CallOptions, modelId: string): { warnings: SharedV3Warning[]; ctx: CallContext } {
   const warnings: SharedV3Warning[] = [];
   for (const setting of UNSUPPORTED_SETTINGS) {
     if (o[setting] !== undefined) warnings.push({ type: "unsupported", feature: setting });
@@ -161,7 +164,7 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   const sourceSessionId = isSide ? sessionId : undefined;
   const rawForkSource = !isSide ? headerValue(o.headers, FORK_HEADER) : undefined;
   const forkSourceKey = rawForkSource && rawForkSource !== key ? rawForkSource : undefined;
-  return { warnings, ctx: { key, sourceSessionId, forkSourceKey, kind, system, tools } };
+  return { warnings, ctx: { key, sourceSessionId, forkSourceKey, kind, system, tools, modelId } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -201,10 +204,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   constructor(
     readonly modelId: string,
     private readonly deps: AgyAcpDeps,
+    private readonly catalogModel?: CatalogModel,
   ) {}
 
   async doStream(o: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<Part> }> {
-    const { warnings, ctx } = prepareCall(o);
+    const effort = headerValue(o.headers, EFFORT_HEADER);
+    const target = effort ? this.catalogModel?.variants.get(effort) : this.catalogModel?.defaultId ?? this.modelId;
+    if (!target) throw new Error(`Unknown thinking variant "${effort}" for ${this.modelId}`);
+    const { warnings, ctx } = prepareCall(o, target);
     let out!: Out;
     const stream = new ReadableStream<Part>({
       start: (controller) => {
@@ -271,7 +278,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return {
       cwd,
       ...(append ? { systemPromptAppend: append } : {}),
-      modelId: this.modelId,
+      modelId: ctx.modelId,
     };
   }
 
@@ -289,10 +296,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
 
   private async ensureModelBounded(
     live: LiveSession,
+    modelId: string,
     abortSignal: AbortSignal | undefined,
     out: Out,
   ): Promise<boolean> {
-    const switching = live.ensureModel(this.modelId);
+    const switching = live.ensureModel(modelId);
     const waited = await waitBounded(switching, abortSignal);
     if (waited.kind !== "done") {
       void switching.catch(() => {});
@@ -423,12 +431,12 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         live.turn = undefined;
       }
       if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
-        live.config.session.modelId = this.modelId;
+        live.config.session.modelId = ctx.modelId;
         await live.openSession();
       }
-      if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
+      if (!live.turn && !(await this.ensureModelBounded(live, ctx.modelId, o.abortSignal, out))) return;
       if (decision.kind === "continue") this.resolveToolResults(live, decision);
-      await this.step(o, live, decision.blocks, out);
+      await this.step(o, live, ctx.modelId, decision.blocks, out);
       return;
     }
   }
@@ -541,7 +549,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const idPrefix = attempt > 0 ? `r${attempt}-` : "";
       let outcome: StepResult;
       try {
-        outcome = await this.step(o, live, blocks, out, attempt === 0, idPrefix);
+        outcome = await this.step(o, live, ctx.modelId, blocks, out, attempt === 0, idPrefix);
       } finally {
         const turn = live.turn;
         if (turn) {
@@ -592,6 +600,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async step(
     o: LanguageModelV3CallOptions,
     live: LiveSession,
+    modelId: string,
     decisionBlocks: AcpContentBlock[],
     out: Out,
     retryEmpty = false,
@@ -646,7 +655,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     };
     const nextPrefix = resumedTurn ? `${idPrefix}t${++live.turnSeq}-` : idPrefix;
     try {
-      if (!(await this.ensureModelBounded(live, o.abortSignal, out))) {
+      if (!(await this.ensureModelBounded(live, modelId, o.abortSignal, out))) {
         restorePending();
         return;
       }

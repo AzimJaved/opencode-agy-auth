@@ -1,12 +1,51 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { AGY_ACP_PROVIDER_ID } from "./constants";
+import { AGY_ACP_PROVIDER_ID, EFFORT_HEADER } from "./constants";
 import type { AcpModelInfo } from "./process";
 import type { OpenCodeV2Registration } from "./types";
 
 
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
 export const DEFAULT_CONTEXT_LIMIT = 1_048_576;
+
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "thinking"];
+
+export interface CatalogModel extends AcpModelInfo {
+  defaultId: string;
+  variants: Map<string, string>;
+}
+
+/** Present effort-suffixed agy IDs as variants, retaining exact IDs for ACP. */
+export function groupModels(models: AcpModelInfo[]): CatalogModel[] {
+  const groups = new Map<string, AcpModelInfo[]>();
+  for (const model of models) {
+    const split = model.modelId.lastIndexOf("-");
+    const id = split > 0 && EFFORTS.includes(model.modelId.slice(split + 1)) ? model.modelId.slice(0, split) : model.modelId;
+    const group = groups.get(id);
+    if (group) group.push(model);
+    else groups.set(id, [model]);
+  }
+  return Array.from(groups, ([id, members]) => {
+    const plain = members.find(m => m.modelId === id);
+    const variants = new Map<string, string>();
+    for (const effort of EFFORTS) {
+      const member = members.find(m => m.modelId === `${id}-${effort}`);
+      if (member) variants.set(effort, member.modelId);
+    }
+    const defaultId = plain?.modelId ?? variants.get("high") ?? variants.values().next().value;
+    const selected = members.find(m => m.modelId === defaultId)!;
+    const effort = selected.modelId.slice(id.length + 1);
+    const name = plain ? plain.name : selected.name?.replace(new RegExp(`\\s+(?:\\(${effort}\\)|${effort})$`, "i"), "");
+    const limits = members.flatMap((member) => member.contextLimit === undefined ? [] : [member.contextLimit]);
+    return {
+      modelId: id,
+      name,
+      defaultId: selected.modelId,
+      variants,
+      ...(limits.length > 0 ? { contextLimit: Math.min(...limits) } : {}),
+    };
+  });
+}
 
 /**
  * `aisdk:` package URL of the placeholder module. The bundle ships it as
@@ -123,12 +162,7 @@ export function applyProviderRecord(p: any, pkg: string): void {
   };
 }
 
-/**
- * Mutates an OpenCode model record. No variants: agy model ids already carry the
- * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
- * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
- */
-export function applyModelRecord(m: any, model: AcpModelInfo): void {
+export function applyModelRecord(m: any, model: CatalogModel): void {
   m.id = model.modelId;
   m.modelID = model.modelId;
   m.providerID = AGY_ACP_PROVIDER_ID;
@@ -137,7 +171,7 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.capabilities = { tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] };
   m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
-  m.variants = [];
+  m.variants = Array.from(model.variants.keys(), id => ({ id, headers: { [EFFORT_HEADER]: id } }));
   m.status = "active";
   m.enabled = true;
 }
@@ -154,7 +188,7 @@ export async function registerCatalog(
 ): Promise<OpenCodeV2Registration[]> {
   const applyModels = (target: any): boolean => {
     if (typeof target?.update !== "function") return false;
-    for (const info of models()) {
+    for (const info of groupModels(models())) {
       target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
     }
     return true;

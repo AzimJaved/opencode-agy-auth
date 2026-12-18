@@ -2629,9 +2629,7 @@ describe("AgyAcpLanguageModel", () => {
     live.deferBlocks([{ type: "text", text: "stale steer" }]);
     live.pending.expect({ callId: "stale-pending", toolName: "read", input: { path: "p" } });
     const claimedPending = live.pending.claim("read", { path: "p" });
-    live.pending.expect({ callId: "stale-late", toolName: "read", input: { path: "l" } });
-    live.pending.abandon("read", { path: "l" });
-    live.pending.resolve("stale-late", { text: "stale late", isError: false });
+    live.pending.requeueLateResults([{ callId: "stale-late", outcome: { text: "stale late", isError: false } }]);
 
     await live.openSession();
 

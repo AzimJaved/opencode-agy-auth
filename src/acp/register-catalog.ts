@@ -2,9 +2,11 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AGY_ACP_PROVIDER_ID, EFFORT_HEADER } from "./constants";
 import type { AcpModelInfo } from "./process";
+import type { OpenCodeV2Registration } from "./types";
 
 
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
+export const DEFAULT_CONTEXT_LIMIT = 1_048_576;
 
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "thinking"];
 
@@ -34,7 +36,14 @@ export function groupModels(models: AcpModelInfo[]): CatalogModel[] {
     const selected = members.find(m => m.modelId === defaultId)!;
     const effort = selected.modelId.slice(id.length + 1);
     const name = plain ? plain.name : selected.name?.replace(new RegExp(`\\s+(?:\\(${effort}\\)|${effort})$`, "i"), "");
-    return { modelId: id, name, defaultId: selected.modelId, variants };
+    const limits = members.flatMap((member) => member.contextLimit === undefined ? [] : [member.contextLimit]);
+    return {
+      modelId: id,
+      name,
+      defaultId: selected.modelId,
+      variants,
+      ...(limits.length > 0 ? { contextLimit: Math.min(...limits) } : {}),
+    };
   });
 }
 
@@ -53,8 +62,14 @@ export function placeholderPackage(base: string = import.meta.url): string {
 // different order, which must not churn the catalog.
 function sameModels(a: readonly AcpModelInfo[], b: readonly AcpModelInfo[]): boolean {
   if (a.length !== b.length) return false;
-  const names = new Map(a.map((m) => [m.modelId, m.name]));
-  return names.size === b.length && b.every((m) => names.has(m.modelId) && names.get(m.modelId) === m.name);
+  const byId = new Map(a.map((m) => [m.modelId, m]));
+  return (
+    byId.size === b.length &&
+    b.every((m) => {
+      const existing = byId.get(m.modelId);
+      return existing !== undefined && existing.name === m.name && existing.contextLimit === m.contextLimit;
+    })
+  );
 }
 
 /**
@@ -64,6 +79,7 @@ function sameModels(a: readonly AcpModelInfo[], b: readonly AcpModelInfo[]): boo
  */
 export class ModelRegistry {
   private models: AcpModelInfo[] = [];
+  private readonly contextLimits = new Map<string, number>();
 
   constructor(
     private readonly reload: () => Promise<void> | void,
@@ -74,15 +90,46 @@ export class ModelRegistry {
     return this.models;
   }
 
-  /** Replaces the list; reloads the catalog only when ids or names changed. Returns whether it changed. */
-  async set(models: AcpModelInfo[]): Promise<boolean> {
-    if (sameModels(this.models, models)) return false;
-    this.models = models.map((m) => ({ ...m }));
+  private async triggerReload(): Promise<void> {
     try {
       await this.reload();
     } catch (err) {
       this.log("warn", `agy-acp: catalog reload failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  /** Replaces the list; reloads the catalog only when ids, names, or limits changed. Returns whether it changed. */
+  async set(models: AcpModelInfo[]): Promise<boolean> {
+    for (const m of models) {
+      if (typeof m.contextLimit === "number" && Number.isInteger(m.contextLimit) && m.contextLimit > 0) {
+        this.contextLimits.set(m.modelId, m.contextLimit);
+      }
+    }
+    const normalized: AcpModelInfo[] = models.map((m) => {
+      const limit = this.contextLimits.get(m.modelId);
+      return limit === undefined
+        ? { modelId: m.modelId, ...(m.name === undefined ? {} : { name: m.name }) }
+        : { modelId: m.modelId, ...(m.name === undefined ? {} : { name: m.name }), contextLimit: limit };
+    });
+    if (sameModels(this.models, normalized)) return false;
+    this.models = normalized;
+    await this.triggerReload();
+    return true;
+  }
+
+  /** Records a model's context limit; reloads only when a registered model's effective limit changes. */
+  async setContextLimit(modelId: string, size: number): Promise<boolean> {
+    if (typeof size !== "number" || !Number.isFinite(size)) return false;
+    const limit = Math.trunc(size);
+    if (limit <= 0) return false;
+    const prevKnown = this.contextLimits.get(modelId);
+    if (prevKnown === limit) return false;
+    const prevEffective = prevKnown ?? DEFAULT_CONTEXT_LIMIT;
+    this.contextLimits.set(modelId, limit);
+    const match = this.models.find((m) => m.modelId === modelId);
+    if (match) match.contextLimit = limit;
+    if (!match || limit === prevEffective) return false;
+    await this.triggerReload();
     return true;
   }
 }
@@ -102,6 +149,17 @@ export function applyProviderRecord(p: any, pkg: string): void {
   p.activation = "auto";
   p.integrationID = AGY_ACP_PROVIDER_ID;
   p.description = "Google Antigravity models through the local agy CLI (Agent Client Protocol)";
+  // agy embeds a per-session Conversation ID at the top of the prompt, so throwaway-fork
+  // warming pings always miss Gemini's prompt cache and burn cold input tokens. Default
+  // warming off while letting explicit provider/user settings override it.
+  const cache = p.settings?.cache;
+  p.settings = {
+    ...p.settings,
+    cache: {
+      ...cache,
+      ...(cache?.warming === undefined ? { warming: false } : {}),
+    },
+  };
 }
 
 export function applyModelRecord(m: any, model: CatalogModel): void {
@@ -110,27 +168,68 @@ export function applyModelRecord(m: any, model: CatalogModel): void {
   m.providerID = AGY_ACP_PROVIDER_ID;
   m.name = model.name ?? model.modelId;
   m.family = family(model.modelId);
-  m.capabilities = { tools: true, input: ["text", "image"], output: ["text"] };
-  m.limit = { context: 1_048_576, output: 65_536 };
+  m.capabilities = { tools: true, temperature: false, input: ["text", "image", "audio", "video", "pdf"], output: ["text"] };
+  m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
   m.variants = Array.from(model.variants.keys(), id => ({ id, headers: { [EFFORT_HEADER]: id } }));
   m.status = "active";
   m.enabled = true;
 }
 
+export function isRegistration(value: unknown): value is OpenCodeV2Registration {
+  return typeof value === "object" && value !== null && typeof (value as OpenCodeV2Registration).dispose === "function";
+}
+
 /** Registers the provider and its models with whichever catalog API the host exposes. */
-export function registerCatalog(ctx: any, pkg: string, models: () => AcpModelInfo[]): void {
-  const provider = (editor: any) => editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
-  const model = (editor: any) => {
-    for (const info of groupModels(models())) editor?.update?.(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+export async function registerCatalog(
+  ctx: any,
+  pkg: string,
+  models: () => AcpModelInfo[],
+): Promise<OpenCodeV2Registration[]> {
+  const applyModels = (target: any): boolean => {
+    if (typeof target?.update !== "function") return false;
+    for (const info of groupModels(models())) {
+      target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
+    }
+    return true;
   };
-  if (ctx.provider?.transform && ctx.model?.transform) {
-    ctx.provider.transform(provider);
-    ctx.model.transform(model);
-    return;
+  // Register models in provider.transform (`editor.models.update`, OpenCode >= 2.4.0) so built-in
+  // pre-plugin model transforms (e.g. `opencode.provider.claude-context-caps`) and config aliases see
+  // them, falling back to model.transform only when the provider editor lacks `models.update`.
+  let modelsRegisteredInProvider = false;
+  const provider = (editor: any) => {
+    editor?.update?.(AGY_ACP_PROVIDER_ID, (p: any) => applyProviderRecord(p, pkg));
+    modelsRegisteredInProvider = applyModels(editor?.models);
+  };
+  const model = (editor: any) => {
+    if (modelsRegisteredInProvider) return;
+    applyModels(editor);
+  };
+  const handles: unknown[] = [];
+  if (ctx.provider?.transform) {
+    const providerHandle = await ctx.provider.transform(provider);
+    handles.push(providerHandle);
+    if (ctx.model?.transform) {
+      try {
+        handles.push(await ctx.model.transform(model));
+      } catch (error) {
+        if (isRegistration(providerHandle)) {
+          try {
+            await providerHandle.dispose();
+          } catch {
+            // Ignore disposer failure so the original transform error propagates.
+          }
+        }
+        throw error;
+      }
+    }
+  } else {
+    handles.push(
+      await ctx.catalog?.transform?.((draft: any) => {
+        provider(draft?.provider);
+        if (!modelsRegisteredInProvider) applyModels(draft?.model);
+      }),
+    );
   }
-  ctx.catalog?.transform?.((draft: any) => {
-    provider(draft?.provider);
-    model(draft?.model);
-  });
+  return handles.filter(isRegistration);
 }

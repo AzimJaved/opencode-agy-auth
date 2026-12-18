@@ -28,7 +28,18 @@ describe("classifyAgyError", () => {
     expect(classifyAgyError(new Error("Authentication required")).code).toBe("auth_required");
     const e = classifyAgyError(new JsonRpcError(-32000, "nope"));
     expect(e.code).toBe("auth_required");
-    expect(e.message).toContain("agy");
+    expect(e.message).toContain('"agy login"');
+    expect(e.message).toContain('"agy"');
+  });
+
+  it("classifies -32602 invalid prompt rejections", () => {
+    const e = classifyAgyError(
+      new JsonRpcError(-32602, "Invalid prompt: prompt[1]: audio: data is not valid base64: illegal base64 data at input byte 0"),
+    );
+    expect(e.code).toBe("invalid_prompt");
+    expect(e.message).toContain("agy rejected the prompt (Invalid prompt: prompt[1]");
+    expect(e.message).toContain("Remove or shrink the attached file");
+    expect(classifyAgyError(new JsonRpcError(-32602, "bad session id")).code).toBe("other");
   });
 
   it("classifies missing and too_old probes", () => {
@@ -57,6 +68,68 @@ describe("classifyAgyError", () => {
     const e = classifyAgyError(new Error("agy acp exited (code 1, signal none): segfault"));
     expect(e.code).toBe("crash");
     expect(e.message).toContain("segfault");
+  });
+
+  it("classifies RPC 429 and quota errors as rate_limited", () => {
+    const rpc429 = new JsonRpcError(-32603, "RESOURCE_EXHAUSTED (code 429)");
+    expect(classifyAgyError(rpc429)).toEqual({ code: "rate_limited", message: "RESOURCE_EXHAUSTED (code 429)" });
+    const rpcData = new JsonRpcError(-32603, "internal", { status: "RESOURCE_EXHAUSTED" });
+    expect(classifyAgyError(rpcData).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("429 Too Many Requests"))).toEqual({
+      code: "rate_limited",
+      message: "429 Too Many Requests",
+    });
+    expect(classifyAgyError(new Error("quota exceeded for project"))).toEqual({
+      code: "rate_limited",
+      message: "quota exceeded for project",
+    });
+    expect(classifyAgyError(new Error("request was rate limited"))).toEqual({
+      code: "rate_limited",
+      message: "request was rate limited",
+    });
+    expect(classifyAgyError(new Error("HTTP 429: quota exhausted"))).toEqual({
+      code: "rate_limited",
+      message: "HTTP 429: quota exhausted",
+    });
+    expect(classifyAgyError(new Error('{"code": 429}'))).toEqual({
+      code: "rate_limited",
+      message: '{"code": 429}',
+    });
+    expect(classifyAgyError(new Error("code: 429"))).toEqual({
+      code: "rate_limited",
+      message: "code: 429",
+    });
+    expect(classifyAgyError(new Error("code=429")).code).toBe("rate_limited");
+    expect(classifyAgyError(new JsonRpcError(-32603, "internal", { code: 429 })).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("5-hour usage limit reached"))).toEqual({
+      code: "rate_limited",
+      message: "5-hour usage limit reached",
+    });
+    expect(classifyAgyError(new Error("5-hour third-party usage limit reached")).code).toBe("rate_limited");
+    expect(classifyAgyError(new JsonRpcError(-32603, "Usage limit reached")).code).toBe("rate_limited");
+    // agy 1.5.28 fails NON_RETRYABLE_QUOTA_EXCEEDED immediately instead of retrying it.
+    expect(classifyAgyError(new JsonRpcError(-32603, "NON_RETRYABLE_QUOTA_EXCEEDED")).code).toBe("rate_limited");
+    // agy 1.5.32 treats third-party/individual quota reached as hard quota exhaustion without metadata.
+    expect(classifyAgyError(new Error("third-party quota reached"))).toEqual({
+      code: "rate_limited",
+      message: "third-party quota reached",
+    });
+    expect(classifyAgyError(new JsonRpcError(-32603, "Third-party quota reached")).code).toBe("rate_limited");
+    expect(classifyAgyError(new Error("individual quota reached")).code).toBe("rate_limited");
+  });
+
+  it("keeps tos_disabled, auth_required, and crash ahead of rate_limited and ignores bare 429", () => {
+    const tos = new JsonRpcError(
+      -32603,
+      "RESOURCE_EXHAUSTED (code 429): disabled in this account for violation of Terms of Service",
+    );
+    expect(classifyAgyError(tos)).toEqual({ code: "tos_disabled", message: TOS_DISABLED_TEXT });
+    expect(classifyAgyError(new JsonRpcError(-32000, "RESOURCE_EXHAUSTED (code 429)")).code).toBe("auth_required");
+    expect(classifyAgyError(new Error("agy acp exited (code 1): RESOURCE_EXHAUSTED")).code).toBe("crash");
+    expect(classifyAgyError(new Error("failed on port 429"))).toEqual({
+      code: "other",
+      message: "failed on port 429",
+    });
   });
 
   it("keeps the original message for anything else", () => {

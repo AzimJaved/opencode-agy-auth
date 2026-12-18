@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
-import type { OpenCodeV2PluginContext } from "./types";
+import type {
+  OpenCodeV2AuthMethod,
+  OpenCodeV2ExternalMethod,
+  OpenCodeV2PluginContext,
+  OpenCodeV2Registration,
+} from "./types";
 import type { AgyProbe } from "./binary";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import { AgyAcpError, classifyAgyError } from "./errors";
 import type { AgyAuthMethod } from "./process";
-import { AGY_ACP_PROVIDER_NAME } from "./register-catalog";
+import { AGY_ACP_PROVIDER_NAME, isRegistration } from "./register-catalog";
 
 export type AgyAcpStatus =
   | { status: "checking" }
@@ -13,39 +18,52 @@ export type AgyAcpStatus =
   | { status: "needs_auth"; message: string }
   | { status: "ready"; version: string };
 
+export interface AgyAcpAuthMethodRegistration {
+  integrationID: string;
+  method: OpenCodeV2AuthMethod;
+}
+
 const EXTERNAL_IDS: ReadonlySet<string> = new Set(["oauth-personal", "oauth-business", "agent-platform"]);
 
-function externalMethod(id: string, label: string, title: string, description: string) {
+function externalMethod(
+  id: string,
+  label: string,
+  title: string,
+  description: string,
+): { integrationID: string; method: OpenCodeV2ExternalMethod } {
   return {
     integrationID: AGY_ACP_PROVIDER_ID,
     method: {
       id,
-      type: "external" as const,
+      type: "external",
       label,
-      form: [{ key: "confirmed", type: "boolean" as const, title, description, default: true }],
+      form: [{ key: "confirmed", type: "boolean", title, description, default: true }],
     },
   };
 }
 
 /**
  * Auth methods, mapped to agy's ACP `authMethods`. Google login methods are
- * external: the user signs in with agy itself and the plugin never touches
- * agy's OAuth tokens. The API key is stored by OpenCode (method type `key`).
+ * external: the user signs in with agy itself (`agy login`, or `agy` on older
+ * versions) and the plugin never touches agy's OAuth tokens. OpenCode's
+ * `type: "command"` auth treats stdout as a stored API key (`Credential.Key`)
+ * and closes stdin, so it cannot run interactive CLI sign-in. The API key is
+ * stored by OpenCode (method type `key`).
  */
-export const AGY_ACP_AUTH_METHODS = [
+export const AGY_ACP_AUTH_METHODS: AgyAcpAuthMethodRegistration[] = [
   externalMethod(
     "oauth-personal",
     "Google login (personal account, via agy)",
     "Sign in with agy",
-    'Run "agy" in a terminal and sign in with your Google account, then confirm here. Google\'s policy may still disable accounts used through OpenCode; the Gemini API key or Vertex methods are recommended.',
+    'Run "agy login" (or "agy" on older versions) in a terminal and sign in with your Google account, then confirm here.',
   ),
   externalMethod(
     "oauth-business",
     "Google login (Gemini Enterprise / Workspace, via agy)",
     "Sign in with agy",
-    'Run "agy" in a terminal and sign in with your Gemini Enterprise or Workspace account, then confirm here.',
+    'Run "agy login" (or "agy" on older versions) in a terminal and sign in with your Gemini Enterprise or Workspace account, then confirm here.',
   ),
-  { integrationID: AGY_ACP_PROVIDER_ID, method: { type: "key" as const, label: "Gemini API key" } },
+  { integrationID: AGY_ACP_PROVIDER_ID, method: { type: "key", label: "Gemini API key" } },
   externalMethod(
     "agent-platform",
     "Vertex AI / Agent Platform (Application Default Credentials)",
@@ -54,13 +72,14 @@ export const AGY_ACP_AUTH_METHODS = [
   ),
 ];
 
-export function registerIntegration(ctx: OpenCodeV2PluginContext): void {
-  (ctx.integration as any)?.transform?.((editor: any) => {
+export async function registerIntegration(ctx: OpenCodeV2PluginContext): Promise<OpenCodeV2Registration | undefined> {
+  const handle = await (ctx.integration as any)?.transform?.((editor: any) => {
     editor?.update?.(AGY_ACP_PROVIDER_ID, (integration: any) => {
       integration.name = AGY_ACP_PROVIDER_NAME;
     });
     for (const registration of AGY_ACP_AUTH_METHODS) editor?.method?.update?.(registration);
   });
+  return isRegistration(handle) ? handle : undefined;
 }
 
 export interface ResolvedAuth {

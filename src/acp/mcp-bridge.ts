@@ -9,6 +9,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { STILL_RUNNING_TEXT } from "./constants";
 import { stripToolSummary } from "./stream-map";
+import { toolSignature } from "./tool-signature";
 
 export type JSONSchema7 = Record<string, unknown>;
 
@@ -46,16 +47,11 @@ interface Entry {
   toolName: string;
   canon: string;
   claimed: boolean;
-  onClaim?: () => void;
   timedOut: boolean;
   early?: ToolOutcome;
   settle?: (outcome: ToolOutcome) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
-
-/** Returned when agy calls an OpenCode tool during a side call (title, summary, compaction). */
-export const SIDE_CALL_TOOL_TEXT =
-  "OpenCode tools are not available in this request. Answer with text only, without calling tools.";
 
 export class PendingTools {
   private readonly entries = new Map<string, Entry>();
@@ -64,6 +60,8 @@ export class PendingTools {
   constructor(
     private readonly opts: {
       softTimeoutMs: number | null;
+      /** Called when the MCP client claims an expected call (agy's tools/call arrived). */
+      onClaim?: (callId: string) => void;
     },
   ) {}
 
@@ -71,13 +69,16 @@ export class PendingTools {
     return this.entries.size;
   }
 
-  expect(call: BridgeCall, onClaim?: () => void): void {
+  has(callId: string): boolean {
+    return this.entries.has(callId);
+  }
+
+  expect(call: BridgeCall): void {
     this.entries.set(call.callId, {
       callId: call.callId,
       toolName: call.toolName,
       canon: canonical(stripToolSummary(call.input)),
       claimed: false,
-      onClaim,
       timedOut: false,
     });
   }
@@ -97,8 +98,7 @@ export class PendingTools {
       return Promise.resolve({ text: `No pending OpenCode tool call for ${toolName}`, isError: true });
     }
     entry.claimed = true;
-    entry.onClaim?.();
-    entry.onClaim = undefined;
+    this.opts.onClaim?.(entry.callId);
     if (entry.early) {
       this.entries.delete(entry.callId);
       return Promise.resolve(entry.early);
@@ -117,8 +117,12 @@ export class PendingTools {
     });
   }
 
-  discardUnclaimed(): void {
-    for (const [id, entry] of this.entries) if (!entry.claimed) this.entries.delete(id);
+  /** Removes an expected call that agy abandoned before ever parking or claiming it. */
+  drop(callId: string): boolean {
+    const entry = this.entries.get(callId);
+    if (!entry || entry.claimed) return false;
+    this.entries.delete(callId);
+    return true;
   }
 
   resolve(callId: string, outcome: ToolOutcome): boolean {
@@ -153,6 +157,10 @@ export class PendingTools {
     this.late = [];
     return out;
   }
+
+  requeueLateResults(items: Array<{ callId: string; outcome: ToolOutcome }>): void {
+    if (items.length > 0) this.late.unshift(...items);
+  }
 }
 
 function tokenMatches(header: string | undefined, token: string): boolean {
@@ -169,7 +177,7 @@ function errorResult(text: string) {
 
 export class McpBridge {
   private clientSeen = false;
-  private waiters: Array<() => void> = [];
+  private waiters: Array<(connected: boolean) => void> = [];
   private closed = false;
   private current: { mcp: Server; transport: StreamableHTTPServerTransport };
   private http!: HttpServer;
@@ -188,12 +196,9 @@ export class McpBridge {
     tools: BridgeToolDef[];
     pending: PendingTools;
     log?: (msg: string) => void;
-    /** When false, the tools are listed but every call is refused (side calls). Default true. */
-    callable?: boolean;
   }): Promise<McpBridge> {
     const { tools, pending, log } = opts;
-    const callable = opts.callable ?? true;
-    const options = { strict: false, strictSchema: true, addUsedSchema: false, ownProperties: true };
+    const options = { strict: false, strictSchema: true, addUsedSchema: false, ownProperties: true, allErrors: true };
     const ajv = addFormats(new Ajv(options));
     const draft2020 = addFormats(new Ajv2020(options));
     const validators = new Map<string, ValidateFunction>();
@@ -214,14 +219,17 @@ export class McpBridge {
     }
 
     const callError = (name: string, input: unknown): string | undefined => {
-      if (!callable) return SIDE_CALL_TOOL_TEXT;
       const validate = validators.get(name);
       if (!validate) return `Unknown or unsupported OpenCode tool: ${name}`;
       if (!input || typeof input !== "object" || Array.isArray(input) || !validate(input)) {
-        return `Invalid input for OpenCode tool ${name}`;
+        const detail = ajv.errorsText(validate.errors);
+        log?.(`invalid input for ${name}: ${detail}`);
+        const sig = toolSignature(tools.find((t) => t.name === name)!);
+        const hint = sig === name ? "" : `. Expected arguments: ${sig}`;
+        return `Invalid input for OpenCode tool ${name}: ${detail}${hint}`;
       }
-      return undefined;
     };
+
     const makePair = (onList: () => void) => {
       const mcp = new Server({ name: "opencode-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
       const transport = new StreamableHTTPServerTransport({
@@ -309,15 +317,16 @@ export class McpBridge {
     this.clientSeen = true;
     const waiters = this.waiters;
     this.waiters = [];
-    for (const wake of waiters) wake();
+    for (const wake of waiters) wake(true);
   }
 
   waitForClient(timeoutMs: number): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
     if (this.clientSeen) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      const wake = () => {
+      const wake = (connected: boolean) => {
         clearTimeout(timer);
-        resolve(true);
+        resolve(connected);
       };
       const timer = setTimeout(() => {
         this.waiters = this.waiters.filter((w) => w !== wake);
@@ -330,6 +339,9 @@ export class McpBridge {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const wake of waiters) wake(false);
     await this.current.mcp.close().catch(() => {});
     await new Promise<void>((resolve) => {
       this.http.close(() => resolve());

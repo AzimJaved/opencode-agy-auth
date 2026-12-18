@@ -5,17 +5,16 @@ const ALLOW_KINDS: readonly AcpPermissionOption["kind"][] = ["allow_once", "allo
 const REJECT_KINDS: readonly AcpPermissionOption["kind"][] = ["reject_once", "reject_always"];
 
 /**
- * Allows only `call_mcp_tool` aimed at the OpenCode bridge. Replies `cancelled`
- * only when no option of the needed kind exists.
+ * Allows only `call_mcp_tool` aimed at the OpenCode bridge and rejects
+ * everything else, including agy's built-in `read_file`: file reads go
+ * through the OpenCode `read` tool so OpenCode permission rules apply.
+ * Replies `cancelled` only when no option of the needed kind exists.
  */
-export function decidePermission(
-  req: AcpPermissionRequest,
-): {
+export function decidePermission(req: AcpPermissionRequest): {
   response: AcpPermissionResponse;
   allowed: boolean;
 } {
-  const toolCall = req.toolCall ?? { toolCallId: "" };
-  const allowed = classifyToolCall(toolCall).kind === "bridge";
+  const allowed = classifyToolCall(req.toolCall ?? { toolCallId: "" }).kind === "bridge";
   const options = req.options ?? [];
   for (const kind of allowed ? ALLOW_KINDS : REJECT_KINDS) {
     const option = options.find((o) => o.kind === kind);

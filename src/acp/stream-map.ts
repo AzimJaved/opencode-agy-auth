@@ -67,16 +67,33 @@ function resultText(tc: AcpToolCall): string {
   return "";
 }
 
-const AGY_RETRY_LINE = /^\s*⚠ API error \(attempt \d+\): RESOURCE_EXHAUSTED \(code 429\)[^\n]*\s*$/;
-const AGY_RATE_LIMIT_LINE = /^\s*⚠ (RESOURCE_EXHAUSTED \(code 429\)[^\n]*?)\s*$/;
+/**
+ * Result for a built-in call agy reports as failed without output. agy does this
+ * for every other call of a parallel batch once one call is denied.
+ */
+export function cancelledCallText(toolName: string): string {
+  return (
+    `agy cancelled ${toolName} because another call in the same step was denied or failed. ` +
+    "Retry it; to read a file, use the OpenCode read tool."
+  );
+}
+
+const AGY_RETRY_LINE =
+  /^\s*⚠ API error \(attempt \d+\): (?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED|[^\n]*\bcode (?:429|500|502|503|504)\b)[^\n]*\s*$/;
+const AGY_RATE_LIMIT_LINE =
+  /^\s*⚠ ((?:RESOURCE_EXHAUSTED \(code 429\)|NON_RETRYABLE_QUOTA_EXCEEDED|(?:5-hour (?:third-party )?)?[Uu]sage limit reached|(?:(?:[Tt]hird-party|[Ii]ndividual) )?[Qq]uota reached)[^\n]*?)\s*$/;
 
 export class StreamMapper {
   private open?: { kind: "text" | "reasoning"; id: string };
   private counter = 0;
   private readonly seen = new Set<string>();
   private readonly providerCalls = new Map<string, string>();
-  /** agy's final 429 message, set when agy gave up retrying a rate-limited request. */
+  /** agy's final 429 or usage-limit message, set when agy stopped on a quota/rate limit. */
   rateLimit?: string;
+  /** Provider-executed calls that failed since agy last wrote text. */
+  failedCalls: string[] = [];
+
+  constructor(private readonly idPrefix = "") {}
 
   map(update: AcpSessionUpdate): MappedEvent {
     switch (update.sessionUpdate) {
@@ -114,6 +131,7 @@ export class StreamMapper {
   finish(): LanguageModelV3StreamPart[] {
     const parts = this.close();
     for (const [toolCallId, toolName] of this.providerCalls) {
+      this.failedCalls.push(toolName);
       parts.push({
         type: "tool-result",
         toolCallId,
@@ -135,10 +153,11 @@ export class StreamMapper {
 
   private chunk(kind: "text" | "reasoning", content: { type: string; text?: string }): LanguageModelV3StreamPart[] {
     if (content?.type !== "text" || !content.text) return [];
+    if (kind === "text") this.failedCalls = [];
     const parts: LanguageModelV3StreamPart[] = [];
     if (this.open?.kind !== kind) {
       parts.push(...this.close());
-      const id = `${kind}-${this.counter++}`;
+      const id = `${this.idPrefix}${kind}-${this.counter++}`;
       this.open = { kind, id };
       parts.push({ type: `${kind}-start`, id });
     }
@@ -172,6 +191,8 @@ export class StreamMapper {
           input: inputJson(tc, cls),
           providerExecuted: true,
         });
+        // agy reports the siblings of a denied call as new calls that are already failed.
+        parts.push(...this.toolUpdate(tc));
         return { parts };
       }
     }
@@ -183,12 +204,15 @@ export class StreamMapper {
     if (tc.status !== "completed" && tc.status !== "failed") return [];
     this.providerCalls.delete(tc.toolCallId);
     const parts = this.close();
+    const failed = tc.status === "failed";
+    if (failed) this.failedCalls.push(toolName);
+    const text = resultText(tc);
     parts.push({
       type: "tool-result",
       toolCallId: tc.toolCallId,
       toolName,
-      result: resultText(tc),
-      ...(tc.status === "failed" ? { isError: true } : {}),
+      result: failed && text === "" ? cancelledCallText(toolName) : text,
+      ...(failed ? { isError: true } : {}),
     });
     return parts;
   }
@@ -214,16 +238,18 @@ export function mapUsage(u?: AcpUsage): LanguageModelV3Usage {
   const cacheWrite = u?.cachedWriteTokens;
   const out = u?.outputTokens;
   const thought = u?.thoughtTokens;
+  // agy reports inputTokens as non-cached input (totalTokens = input + cachedRead + cachedWrite + output).
+  const hasInput = input !== undefined || cacheRead !== undefined || cacheWrite !== undefined;
   return {
     inputTokens: {
-      total: input,
-      noCache: input === undefined ? undefined : input - (cacheRead ?? 0) - (cacheWrite ?? 0),
+      total: hasInput ? (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) : undefined,
+      noCache: input,
       cacheRead,
       cacheWrite,
     },
     outputTokens: {
       total: out,
-      text: out !== undefined && thought !== undefined ? out - thought : undefined,
+      text: out !== undefined && thought !== undefined ? Math.max(0, out - thought) : undefined,
       reasoning: thought,
     },
   };

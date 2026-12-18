@@ -146,9 +146,37 @@ describe("McpBridge", () => {
     const bad = await client.callTool({ name: "read", arguments: { path: 5 } });
     expect(bad.isError).toBe(true);
     expect(text(bad)).toContain("read");
+    expect(text(bad)).toContain("Expected arguments: read(path: string)");
     const unknown = await client.callTool({ name: "nope", arguments: {} });
     expect(unknown.isError).toBe(true);
     expect(text(unknown)).toContain("nope");
+  });
+
+  it("rejects invalid input without claiming the announcement", async () => {
+    const { pending, client } = await setup();
+    pending.expect({ callId: "t1", toolName: "read", input: { path: 5 } });
+    const bad = await client.callTool({ name: "read", arguments: { path: 5 } });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toContain("Invalid input");
+    expect(pending.drop("t1")).toBe(true);
+
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "b" } });
+    pending.resolve("t2", { text: "fresh", isError: false });
+    const ok = await client.callTool({ name: "read", arguments: { path: "b" } });
+    expect(text(ok)).toBe("fresh");
+  });
+
+  it("drop removes an unclaimed entry and leaves claimed entries untouched", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "b" } });
+    const claimed = pending.claim("read", { path: "b" });
+    expect(pending.drop("t1")).toBe(true);
+    expect(pending.has("t1")).toBe(false);
+    expect(pending.drop("t1")).toBe(false);
+    expect(pending.drop("t2")).toBe(false);
+    expect(pending.resolve("t2", { text: "ok", isError: false })).toBe(true);
+    expect(await claimed).toEqual({ text: "ok", isError: false });
   });
 
   it("tool_summary_passes_validation_with_strict_schema", async () => {
@@ -221,6 +249,52 @@ describe("McpBridge", () => {
     await bridge.close();
     await expect(fetch(bridge.url, { method: "POST" })).rejects.toThrow();
   });
+
+  it("close immediately resolves pending waitForClient to false and clears its timer", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const waiting = bridge.waitForClient(60_000);
+      const waitCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 60_000);
+      expect(waitCallIdx).toBeGreaterThanOrEqual(0);
+      waitTimer = setTimeoutSpy.mock.results[waitCallIdx]!.value;
+
+      await bridge.close();
+
+      const result = await Promise.race([waiting, sleep(200).then(() => "hung")]);
+      expect(result).toBe(false);
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(waitTimer);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      if (waitTimer) clearTimeout(waitTimer);
+    }
+  });
+
+  it("waitForClient after close immediately resolves to false without arming a timer", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    await bridge.close();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const result = await Promise.race([bridge.waitForClient(50), sleep(200).then(() => "hung")]);
+      expect(result).toBe(false);
+      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === 50)).toBe(false);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("waitForClient returns false after close even if a client connected earlier", async () => {
+    const { bridge, client } = await setup();
+    await client.listTools();
+    expect(await bridge.waitForClient(10)).toBe(true);
+    await bridge.close();
+    expect(await bridge.waitForClient(10)).toBe(false);
+  });
 });
 
 describe("McpBridge resilience", () => {
@@ -256,8 +330,8 @@ describe("McpBridge resilience", () => {
     const bad = await client.callTool({ name: "strict", arguments: { n: "x" } });
     expect(bad.isError).toBe(true);
     expect(text(bad)).toContain("strict");
-    expect(bridge.callError("strict", { n: 1 })).toBeUndefined();
-    expect(bridge.callError("strict", { n: 1, extra: true })).toContain("Invalid input");
+    const extra = await client.callTool({ name: "strict", arguments: { n: 1, extra: true } });
+    expect(text(extra)).toContain("Invalid input");
   });
 
   it("refuses calls when their schema could not be compiled", async () => {
@@ -408,5 +482,48 @@ describe("PendingTools", () => {
     await pending.claim("read", {});
     pending.rejectAll(CANCELLED_TEXT);
     expect(pending.resolve("a", { text: "x", isError: false })).toBe(false);
+  });
+
+  it("has reports whether a callId is currently tracked", async () => {
+    const pending = new PendingTools({ softTimeoutMs: 5 });
+    expect(pending.has("a")).toBe(false);
+    pending.expect({ callId: "a", toolName: "read", input: {} });
+    expect(pending.has("a")).toBe(true);
+
+    // Timed-out calls stay tracked until their late result resolves them.
+    await pending.claim("read", {});
+    expect(pending.has("a")).toBe(true);
+    pending.resolve("a", { text: "late", isError: false });
+    expect(pending.has("a")).toBe(false);
+
+    // Normal resolve removes the entry immediately once claimed.
+    pending.expect({ callId: "b", toolName: "read", input: {} });
+    const claimed = pending.claim("read", {});
+    expect(pending.has("b")).toBe(true);
+    pending.resolve("b", { text: "ok", isError: false });
+    await claimed;
+    expect(pending.has("b")).toBe(false);
+  });
+
+  it("requeueLateResults prepends items ahead of newly arrived late results", async () => {
+    const pending = new PendingTools({ softTimeoutMs: 5 });
+    pending.expect({ callId: "t1", toolName: "read", input: { path: "1" } });
+    pending.expect({ callId: "t2", toolName: "read", input: { path: "2" } });
+    await Promise.all([pending.claim("read", { path: "1" }), pending.claim("read", { path: "2" })]);
+
+    pending.resolve("t1", { text: "first", isError: false });
+    const taken = pending.takeLateResults();
+    expect(taken).toEqual([{ callId: "t1", outcome: { text: "first", isError: false } }]);
+
+    // A newer late result arrives before the earlier ones are requeued.
+    pending.resolve("t2", { text: "second", isError: false });
+    pending.requeueLateResults([]);
+    pending.requeueLateResults(taken);
+
+    expect(pending.takeLateResults()).toEqual([
+      { callId: "t1", outcome: { text: "first", isError: false } },
+      { callId: "t2", outcome: { text: "second", isError: false } },
+    ]);
+    expect(pending.takeLateResults()).toEqual([]);
   });
 });

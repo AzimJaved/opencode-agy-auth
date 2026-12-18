@@ -1,12 +1,28 @@
-import type { OpenCodeV2PluginContext, PluginClient } from "./types";
+import path from "node:path";
+import type { OpenCodeV2PluginContext, OpenCodeV2Registration, PluginClient } from "./types";
 import { createAgyPluginInstaller } from "./agy-plugin";
 import { listAgyModels, probeAgy, type AgyProbe } from "./binary";
-import { AGY_ACP_PROVIDER_ID, KIND_HEADER, MODELS_STARTUP_WAIT_MS, SESSION_HEADER } from "./constants";
+import {
+  AGY_ACP_PROVIDER_ID,
+  AGY_TOOL_TIMEOUT_ENV,
+  FORK_HEADER,
+  KIND_HEADER,
+  MODELS_STARTUP_WAIT_MS,
+  SESSION_HEADER,
+} from "./constants";
+import { createAgyDebugLog } from "./debug";
+import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
-import { publishStatus, registerIntegration, resolveAuth, statusFromProbe, type AgyAcpStatus } from "./register-auth";
-import { groupModels, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
+import {
+  publishStatus,
+  registerIntegration,
+  resolveAuth,
+  statusFromProbe,
+  type AgyAcpStatus,
+} from "./register-auth";
+import { groupModels, isRegistration, ModelRegistry, placeholderPackage, registerCatalog } from "./register-catalog";
 import { SessionStore } from "./session-sync";
 
 export type { AgyAcpStatus } from "./register-auth";
@@ -35,6 +51,25 @@ export interface AgyAcpRegistration {
 }
 
 const PLUGIN_NOTICE_TITLE = "agy plugin installed";
+/**
+ * The event stream is host-wide, so every location's instance sees every
+ * `location.shutdown`. An event or context without a directory counts as own.
+ */
+function isOwnLocation(
+  event: { directory?: string; workspaceID?: string } | undefined,
+  own: { directory?: string; workspaceID?: string } | undefined,
+): boolean {
+  if (!event?.directory || !own?.directory) return true;
+  return path.resolve(event.directory) === path.resolve(own.directory) && event.workspaceID === own.workspaceID;
+}
+
+const EVENT_TYPES = [
+  "session.deleted",
+  "session.moved",
+  "credential.switched",
+  "credential.updated",
+  "location.shutdown",
+];
 
 function defaultLog(level: "info" | "warn" | "error", msg: string): void {
   console[level](`[Agy ACP] ${msg}`);
@@ -88,9 +123,39 @@ export async function registerAgyAcpProvider(
   let probe: AgyProbe | undefined;
   let lastIdentity: string | undefined;
   let installing: Promise<void> | undefined;
+  // After dispose, late results (probe, discovery, or session/new) never touch status or the catalog.
+  let disposed = false;
   const installers = new Map<string, () => Promise<void>>();
+  const sessionCwds = new Map<string, string>();
+  const sessionForks = new Map<string, string | null>();
+  let cwdEpoch = 0;
+
+  const resolveForkSource = async (sessionID: string): Promise<string | undefined> => {
+    const cached = sessionForks.get(sessionID);
+    if (cached !== undefined) return cached ?? undefined;
+    if (typeof ctx.session?.get !== "function") return undefined;
+    const epoch = cwdEpoch;
+    try {
+      const info = await ctx.session.get({ sessionID });
+      if (disposed || epoch !== cwdEpoch) return sessionForks.get(sessionID) ?? undefined;
+      const dir = info?.location?.directory;
+      if (typeof dir === "string" && dir.length > 0 && !sessionCwds.has(sessionID)) {
+        sessionCwds.set(sessionID, dir);
+      }
+      const parentID = info?.fork?.sessionID;
+      if (typeof parentID === "string" && parentID.length > 0 && parentID !== sessionID) {
+        sessionForks.set(sessionID, parentID);
+        return parentID;
+      }
+      if (info !== undefined) sessionForks.set(sessionID, null);
+    } catch {
+      // Fork lookup is best-effort; fall back to normal session creation.
+    }
+    return undefined;
+  };
 
   const setStatus = (next: AgyAcpStatus) => {
+    if (disposed) return;
     const previous = status;
     status = next;
     if (previous.status === "needs_auth" || next.status === "needs_auth") void publishStatus(ctx, next);
@@ -98,12 +163,15 @@ export async function registerAgyAcpProvider(
   };
 
   const runProbe = async () => {
+    let next: AgyProbe;
     try {
-      probe = await probeFn(env);
+      next = await probeFn(env);
     } catch (error) {
-      probe = { status: "failed", path: "agy", error: error instanceof Error ? error.message : String(error) };
+      next = { status: "failed", path: "agy", error: error instanceof Error ? error.message : String(error) };
     }
-    setStatus(statusFromProbe(probe));
+    if (disposed) return;
+    probe = next;
+    setStatus(statusFromProbe(next));
   };
 
   const notify = (message: string) => {
@@ -133,8 +201,6 @@ export async function registerAgyAcpProvider(
   // Last list that worked, per account, kept in memory only. A transient
   // `agy models` failure restores it instead of emptying the picker.
   const lastGood = new Map<string, AcpModelInfo[]>();
-  // After dispose, late results (discovery or session/new) never touch the catalog.
-  let disposed = false;
   const setModels = async (gen: number, models: AcpModelInfo[], identity?: string): Promise<void> => {
     if (disposed || gen !== generation) return;
     if (identity !== undefined) lastGood.set(identity, models);
@@ -145,6 +211,7 @@ export async function registerAgyAcpProvider(
   const discover = async (): Promise<void> => {
     const gen = ++generation;
     await probing;
+    if (disposed) return;
     if (probe?.status !== "ready") {
       await setModels(gen, []);
       return;
@@ -153,9 +220,12 @@ export async function registerAgyAcpProvider(
     const fallback = (): AcpModelInfo[] => identity === undefined ? [] : lastGood.get(identity) ?? [];
     try {
       const auth = await resolveAuth(ctx);
+      if (disposed || gen !== generation) return;
       identity = auth.identity;
+      lastIdentity = identity;
       const authEnv = applyAgyAuthEnv(env, { authMethod: auth.method, ...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }) });
       const result = await listModels(probe.path, authEnv);
+      if (disposed) return;
       if (!result.recognized) {
         log("warn", "agy-acp: unrecognized agy models output");
         await setModels(gen, fallback());
@@ -163,6 +233,7 @@ export async function registerAgyAcpProvider(
       }
       await setModels(gen, result.models, auth.identity);
     } catch (error) {
+      if (disposed) return;
       log("warn", `agy-acp: agy models failed: ${error instanceof Error ? error.message : String(error)}`);
       await setModels(gen, fallback());
     }
@@ -171,11 +242,26 @@ export async function registerAgyAcpProvider(
   const deps: AgyAcpDeps = {
     pool: depOverrides.pool ?? new AgyProcessPool<LiveSession>(),
     store: depOverrides.store ?? new SessionStore(),
-    get agyPath() {
-      if (probe?.status !== "ready") throw probeError(probe, status);
-      return probe.path;
-    },
+    agyPath: "agy",
     cwd: depOverrides.cwd ?? ctx.location?.directory ?? ctx.location?.root ?? process.cwd(),
+    resolveCwd: async (sessionID: string) => {
+      const cached = sessionCwds.get(sessionID);
+      if (cached !== undefined) return cached;
+      if (typeof ctx.session?.get !== "function") return undefined;
+      const epoch = cwdEpoch;
+      try {
+        const info = await ctx.session.get({ sessionID });
+        if (disposed || epoch !== cwdEpoch) return sessionCwds.get(sessionID);
+        const dir = info?.location?.directory;
+        if (typeof dir === "string" && dir.length > 0) {
+          sessionCwds.set(sessionID, dir);
+          return dir;
+        }
+      } catch {
+        // Fall back to workspace cwd when session lookup fails.
+      }
+      return undefined;
+    },
     env,
     log,
     auth: async () => {
@@ -201,7 +287,12 @@ export async function registerAgyAcpProvider(
       return installing;
     },
     onModels: (models) => {
+      if (models.length === 0) return;
       void setModels(++generation, models, lastIdentity);
+    },
+    onContextLimit: (modelId, size) => {
+      if (disposed) return;
+      void registry.setContextLimit(modelId, size);
     },
     onAuthStatus: (failure) => {
       if (failure !== undefined) setStatus({ status: "needs_auth", message: failure });
@@ -209,14 +300,47 @@ export async function registerAgyAcpProvider(
     },
     ...depOverrides,
   };
+  Object.defineProperty(deps, "agyPath", {
+    enumerable: false,
+    get: () => {
+      if (depOverrides.agyPath !== undefined) return depOverrides.agyPath;
+      if (probe?.status !== "ready") throw probeError(probe, status);
+      return probe.path;
+    },
+  });
+
+  const registrations: OpenCodeV2Registration[] = [];
+  const track = (reg: unknown) => {
+    if (isRegistration(reg)) registrations.push(reg);
+  };
+
+  let disposePromise: Promise<void> | undefined;
+  const doDispose = async (): Promise<void> => {
+    for (const reg of registrations.splice(0)) {
+      try {
+        await reg.dispose();
+      } catch {
+        // Ignore individual disposer failures so remaining handles and child processes still clean up.
+      }
+    }
+    try {
+      await deps.pool.disposeAll();
+    } catch (error) {
+      log("warn", `agy-acp: pool dispose failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    sessionCwds.clear();
+    sessionForks.clear();
+    cwdEpoch++;
+  };
+
   const handle: AgyAcpRegistration = {
     deps,
     ready: Promise.resolve(),
     modelsReady: Promise.resolve(),
     status: () => status,
-    dispose: async () => {
+    dispose: () => {
       disposed = true;
-      await deps.pool.disposeAll();
+      return (disposePromise ??= doDispose());
     },
   };
 
@@ -230,42 +354,153 @@ export async function registerAgyAcpProvider(
   handle.ready = probing;
   handle.modelsReady = discover();
 
-  registerCatalog(ctx, placeholderPackage(), () => registry.list());
-  registerIntegration(ctx);
+  try {
+    for (const reg of await registerCatalog(ctx, placeholderPackage(), () => registry.list())) track(reg);
+    track(await registerIntegration(ctx));
 
-  const sdkRegistration = await ctx.aisdk?.hook("sdk", (event: any) => {
-    if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
-    event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(
-      modelId, deps, groupModels(registry.list()).find(m => m.modelId === modelId),
-    ) };
-  });
+    track(
+      await ctx.aisdk?.hook("sdk", (event: any) => {
+        if (event?.model?.providerID !== AGY_ACP_PROVIDER_ID && event?.providerID !== AGY_ACP_PROVIDER_ID) return;
+        const options: Record<string, unknown> | undefined = event?.options;
+        const timeout = resolveSoftTimeoutMs(options, env);
+        const debug = createAgyDebugLog(env);
+        if (debug) {
+          const final = `source=${timeout.source} ms=${timeout.ms}`;
+          if (options?.toolTimeout !== undefined && timeout.source !== "option") {
+            debug("tool-timeout", `ignored invalid toolTimeout ${final}`);
+          } else if (timeout.source === "default" && env[AGY_TOOL_TIMEOUT_ENV] !== undefined) {
+            debug("tool-timeout", `ignored invalid ${AGY_TOOL_TIMEOUT_ENV} ${final}`);
+          } else if (timeout.clamped) {
+            debug("tool-timeout", `clamped ${final}`);
+          }
+        }
+        const modelDeps: AgyAcpDeps = {
+          ...deps,
+          get agyPath() { return deps.agyPath; },
+          softTimeoutMs: timeout.ms,
+        };
+        event.sdk = {
+          languageModel: (modelId: string) => new AgyAcpLanguageModel(
+            modelId, modelDeps, groupModels(registry.list()).find((model) => model.modelId === modelId),
+          ),
+        };
+      }),
+    );
 
-  ctx.session.hook(
-    "model.request",
-    (ev) => {
-      if (!ev || !belongsToProvider(ev)) return;
-      ev.headers = ev.headers ?? {};
-      ev.headers[SESSION_HEADER] = ev.sessionID;
-      ev.headers[KIND_HEADER] = ev.kind;
-    },
-    { providerID: AGY_ACP_PROVIDER_ID },
-  );
+    track(
+      await ctx.session.hook(
+        "model.request",
+        async (ev) => {
+          if (!ev || !belongsToProvider(ev)) return;
+          ev.headers = ev.headers ?? {};
+          ev.headers[SESSION_HEADER] = ev.sessionID;
+          ev.headers[KIND_HEADER] = ev.kind;
+          if (ev.kind === "primary" && ev.sessionID) {
+            const sourceID = await resolveForkSource(ev.sessionID);
+            if (sourceID) ev.headers[FORK_HEADER] = sourceID;
+          }
+        },
+        { providerID: AGY_ACP_PROVIDER_ID },
+      ),
+    );
 
-  // agy retries internally; OpenCode retrying a turn would replay it.
-  ctx.session.hook(
-    "retry",
-    (ev: any) => {
-      if (!ev || !belongsToProvider(ev)) return;
-      ev.retryable = false;
-    },
-    { providerID: AGY_ACP_PROVIDER_ID },
-  );
+    // agy retries internally; OpenCode retrying a turn would replay it.
+    track(
+      await ctx.session.hook(
+        "retry",
+        (ev) => {
+          if (!ev || !belongsToProvider(ev)) return;
+          ev.decision = { retry: false };
+        },
+        { providerID: AGY_ACP_PROVIDER_ID },
+      ),
+    );
+  } catch (error) {
+    await handle.dispose();
+    throw error;
+  }
 
-  handle.dispose = async () => {
-    disposed = true;
-    if (sdkRegistration && typeof sdkRegistration.dispose === "function") sdkRegistration.dispose();
-    await deps.pool.disposeAll();
-  };
+  if (typeof ctx.event?.subscribe === "function") {
+    const ac = new AbortController();
+    try {
+      const stream = await ctx.event.subscribe({ types: [...EVENT_TYPES], signal: ac.signal });
+      const iter = stream[Symbol.asyncIterator]();
+      track({
+        dispose: async () => {
+          ac.abort();
+          try {
+            await iter.return?.();
+          } catch {
+            // Ignore iterator shutdown errors during dispose.
+          }
+        },
+      });
+      const consumeEvents = async () => {
+        try {
+          while (!disposed && !ac.signal.aborted) {
+            const next = await iter.next();
+            if (next.done || disposed || ac.signal.aborted) break;
+            const ev = next.value;
+            try {
+              if (ev?.type === "session.deleted") {
+                const sessionID = ev.data?.sessionID;
+                if (typeof sessionID === "string" && sessionID.length > 0) {
+                  sessionCwds.delete(sessionID);
+                  sessionForks.delete(sessionID);
+                  cwdEpoch++;
+                  try {
+                    await deps.pool.release(sessionID);
+                  } finally {
+                    await deps.store.delete(sessionID).catch(() => {});
+                  }
+                }
+              } else if (ev?.type === "session.moved") {
+                const sessionID = ev.data?.sessionID;
+                if (typeof sessionID === "string" && sessionID.length > 0) {
+                  const dir = ev.data?.location?.directory;
+                  if (typeof dir === "string" && dir.length > 0) sessionCwds.set(sessionID, dir);
+                  else sessionCwds.delete(sessionID);
+                  cwdEpoch++;
+                  try {
+                    await deps.pool.release(sessionID);
+                  } finally {
+                    await deps.store.delete(sessionID).catch(() => {});
+                  }
+                }
+              } else if (ev?.type === "credential.switched" || ev?.type === "credential.updated") {
+                if (ev.data?.integrationID === AGY_ACP_PROVIDER_ID) {
+                  probing = runProbe();
+                  void discover();
+                }
+              } else if (ev?.type === "location.shutdown" && isOwnLocation(ev.location, ctx.location)) {
+                void handle
+                  .dispose()
+                  .catch((error) =>
+                    log("warn", `agy-acp: shutdown dispose failed: ${error instanceof Error ? error.message : String(error)}`),
+                  );
+                break;
+              }
+            } catch (error) {
+              if (!disposed) {
+                log(
+                  "warn",
+                  `agy-acp: event ${ev?.type ?? "unknown"} failed: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }
+          }
+        } catch (error) {
+          if (!disposed && !ac.signal.aborted) {
+            log("warn", `agy-acp: event stream failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      };
+      void consumeEvents();
+    } catch (error) {
+      ac.abort();
+      log("warn", `agy-acp: event subscription failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   // Hosts resolve `opencode run -m` and default models right after setup, so give
   // the first `agy models` a bounded head start; a slow agy still fills the
@@ -287,6 +522,7 @@ function catalogReloader(ctx: OpenCodeV2PluginContext): (() => Promise<void>) | 
   if (typeof catalog?.reload === "function") return async () => void (await catalog.reload!());
   if (typeof provider?.reload !== "function" && typeof model?.reload !== "function") return undefined;
   return async () => {
-    await Promise.all([provider?.reload?.(), model?.reload?.()]);
+    await provider?.reload?.();
+    await model?.reload?.();
   };
 }

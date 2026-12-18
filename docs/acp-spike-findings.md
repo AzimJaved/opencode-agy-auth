@@ -351,10 +351,11 @@ Spike: `session/new`, two prompts, kill the `agy acp` process, start a new one, 
 
 ## Reader-free bridge agent (2026-12-01)
 
-With an explicit `tools: []`, `enable_mcp_tools: true`, and the OpenCode tool schemas in `session/new`'s system prompt, the agent can use the bridge without reading schema files. The earlier `read_file` caveat above applies to the older agent template.
+With an explicit `tools: []`, `enable_mcp_tools: true`, and tool arguments described in `session/new`'s system prompt, the agent can use the bridge without reading schema files. The earlier `read_file` caveat above applies to the older agent template.
 
 - **OpenCode 2.4.2 + agy 1.5.10 and 1.5.17:** ran the built plugin in a scratch workspace with two files containing independent random markers. OpenCode allowed `read` on one file and denied it on the other. On each version the host recorded one completed `read` and one `Permission denied: read`. The answer contained the allowed marker; the denied marker did not appear in the run output.
 - **Native reader check, both versions:** with a connected echo-only bridge, the agent reported `read_file` unavailable without emitting a tool call or returning a scratch file's marker. On 1.5.17 a control agent with `tools: [read_file]` returned the marker. The reader-free case is covered by `test/acp/live.test.ts`.
+
 ## Per-step UserInput truncation limit (agy 1.5.21)
 
 Observed via `AGY_ACP_DEBUG=1` on compaction side calls in OpenCode 2.4.3 and verified in the `agy` 1.5.21 binary (`TrajectoryChatConverter.getMaxTokensForStep` -> `truncateStringToTokenLimit` with `EstimateTokenCounter` at `3.0` bytes/token):
@@ -362,10 +363,265 @@ Observed via `AGY_ACP_DEBUG=1` on compaction side calls in OpenCode 2.4.3 and ve
 - `agy` caps each `UserInput` step at `64,000` estimated tokens (`192,000` UTF-8 bytes including `agy`'s ~419 B `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` wrapper) and silently tail-truncates overflow to `191,581` bytes followed by `<truncated N bytes>`.
 - Across independent runs (390 KB, 605 KB, and 642 KB prompts; system prompts from 17 KB to 134 KB), the kept user payload was identically `191,581` bytes regardless of total prompt size.
 - When `decideSync()` emits an unbounded `<conversation-checkpoint>` followed by a trailing user block (such as OpenCode's compaction `<template>`), tail-truncation cuts off recent history and drops the trailing block completely.
-- Mitigation: `session-sync.ts` budgets single-step prompts under `MAX_PROMPT_BYTES` (`160,000` UTF-8 bytes, ~32 KB headroom), reserving trailing user blocks first and progressively shrinking `<conversation-checkpoint>` oldest-first (tool outputs -> oversized tool-call inputs -> older reasoning -> oldest entries -> UTF-8-safe clamp). Compaction throwaway side calls also omit the primary agent's `ctx.system` (zero prompt-cache reuse on throwaway sessions and conflicting agent instructions).
-## Reader-free bridge agent (2026-12-01)
+- Mitigation: `session-sync.ts` omits assistant reasoning unconditionally from checkpoints and budgets single-step prompts under `MAX_PROMPT_BYTES` (`160,000` UTF-8 bytes, ~32 KB headroom), reserving trailing user blocks first and progressively shrinking `<conversation-checkpoint>` oldest-first (tool outputs -> oversized tool-call inputs -> oldest entries -> UTF-8-safe clamp). Compaction throwaway side calls also omit the primary agent's `ctx.system` (zero prompt-cache reuse on throwaway sessions and conflicting agent instructions).
 
-With an explicit `tools: []`, `enable_mcp_tools: true`, and the OpenCode tool schemas in `session/new`'s system prompt, the agent can use the bridge without reading schema files. The earlier `read_file` caveat above applies to the older agent template.
+## Hollow bridge tool arguments (agy 1.5.22 and 1.5.26)
 
-- **OpenCode 2.4.2 + agy 1.5.10 and 1.5.17:** ran the built plugin in a scratch workspace with two files containing independent random markers. OpenCode allowed `read` on one file and denied it on the other. On each version the host recorded one completed `read` and one `Permission denied: read`. The answer contained the allowed marker; the denied marker did not appear in the run output.
-- **Native reader check, both versions:** with a connected echo-only bridge, the agent reported `read_file` unavailable without emitting a tool call or returning a scratch file's marker. On 1.5.17 a control agent with `tools: [read_file]` returned the marker. The reader-free case is covered by `test/acp/live.test.ts`.
+Observed on `compress` (DCP) calls after a large checkpoint replay; verified in agy's own trajectory database (`~/.gemini/antigravity-cli/conversations/<id>.db`, table `steps`), so the arguments were already empty before reaching the bridge:
+
+- agy 1.5.22 emitted `{"content":[null,null,null],"topic":"..."}`, then a probe `{"content":[null],"topic":"temp"}`.
+- agy 1.5.26 emitted `{}`, then `{"content":{},"topic":"check"}`, then `{"content":[{}],"topic":"check"}`; the fourth call was correct.
+- Cause: `call_mcp_tool` takes a schemaless `Arguments` object, and the model only learns nested shapes from agy's schema cache (`~/.gemini/antigravity-cli/mcp/opencode-bridge_bridge/<tool>.json`). That cache is shared by every agy session and rewritten on each `tools/list`, so a session with a different tool set can remove a tool's schema (`compress.json` was missing when checked).
+- Flat tools (`read`, `shell`) survive because their argument names are guessable; `compress` nests objects inside an array.
+- Mitigation: `renderToolIndex()` now lists a compact signature per tool in the system prompt append (`src/acp/tool-signature.ts`, such as `compress(topic: string, content: [{startId: string, endId: string, summary: string}])`, capped at 300 characters), and bridge validation errors end with `Expected arguments: <signature>`. The model no longer depends on the shared cache.
+
+## Denied built-in call ends the turn (agy 1.5.26)
+
+Observed with `AGY_ACP_DEBUG=1` when the model read OpenCode skill files (`~/.cache/opencode/.../skills/<name>/*.md`, outside the workspace) with the built-in `read_file`:
+
+- agy auto-allows `read_file` inside the workspace and its own schema cache; any other path triggers `session/request_permission`, which the plugin rejects (`permission.ts`).
+- After the denial, agy fails every other call of the same parallel batch: each arrives as a new `tool_call` that is already `status: "failed"` with no output, even for workspace paths. agy then ends the prompt with `stopReason: "end_turn"` within milliseconds.
+- Before the fix, these calls got the generic `agy did not report a result` error and the step finished as `stop`, so OpenCode halted mid-task.
+- Mitigation: the tool index tells the model that `read_file` only works inside the workspace and to use the OpenCode `read` tool for other paths. `StreamMapper` closes calls that arrive already completed or failed, and failed calls without output explain the sibling cancellation. When a turn ends with failed built-in calls not followed by text, `language-model.ts` sends one follow-up prompt in the same step (at most once per step). The permission policy is unchanged.
+
+## Re-check on agy 1.5.22
+
+Date: 2026-12-02. OpenCode 2.4.3. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
+
+- Release delta (`1.5.19` through `1.5.22`): `tool_call_update` now populates `rawOutput` and `content[0].content.text` for successful MCP tool calls and `read_file`; `session/load` and `session/resume` reject foreign sessions with JSON-RPC `-32002`; mid-session model switching fixes thinking-block signature HTTP 400s and preserves prompt cache; `agy usage` subcommand matches `agy -p /usage --output-format json`; `edit_file` permission preview updated (unused by the restricted `opencode` agent).
+- `initialize` / `authenticate` / `session/new`: `agentInfo.version` `1.5.22`; `agentCapabilities` (`loadSession`, `sessionCapabilities` resume/close/load/list/additionalDirectories, `auth.logout`, `_meta.antigravity.tier: true`, `_meta.antigravity.systemPrompt.append: true`) and `authMethods` (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`) unchanged. `session/new` returns 20 models and `configOptions` (`model`, `thought_level` including `xhigh`, `mode`).
+- Quota CLI: both `agy -p /usage --output-format json` and `agy usage --output-format json` return `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time` (matches `opencode-quota`).
+- Restricted agent gating: `agy acp --agent opencode` without bridge env lists only `read_file, manage_task`; with bridge connected it lists `read_file, call_mcp_tool, list_resources, read_resource, manage_task`. `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`: 3/3 passed (plain prompt, echo bridge round-trip, never lets `write_file` succeed) with `opencode-bridge` `1.0.2`.
+- Permission shape unchanged: `call_mcp_tool` with `ServerName: opencode-bridge_bridge`, options `allow` (`allow_once`) and `deny` (`reject_once`).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after allow with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`. Still 180 s.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `154.99 s`; `tools.opencode.sessionMove` succeeds in `2.00 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Live Spikes for Tracks C & D (agy 1.5.22)
+
+Date: 2026-12-02. Verified live against `agy 1.5.22` to gate Tracks C and D.
+
+### Spike S1: In-place `session/set_model` and `usage_update.size`
+
+Ran 4 consecutive turns on one `sessionId`, switching models in place via `session/set_model` after establishing a recall token (`ZEBRA-7741`):
+
+- Turn 1 (`gemini-4-carbon-low`): `usage_update.size = 1048576`.
+- Turn 2 (`gemini-4-neon-low`): `session/set_model` returned `{}`, preserved history (`ZEBRA-7741`), `size = 1048576`.
+- Turn 3 (`claude-sonnet-5-5-low`): `session/set_model` immediately emitted `usage_update` with `size = 1000000`, preserved history (`ZEBRA-7741`), and reported `cachedReadTokens: 1202`.
+- Turn 4 (`gemini-4-carbon-low`): `session/set_model` restored `size = 1048576` and preserved history (`ZEBRA-7741`).
+
+Result: Track C can drop `modelId` from the live-session fingerprint, switch models via `session/set_model` without tearing down the session, and sync per-model `contextLimit` from `usage_update.size`.
+
+### Spike S2: Tool-free side-call agent (`opencode-side`)
+
+Tested a restricted markdown agent (`mainAgent: true`, `enable_mcp_tools: false`, `tools: []`) for warm side calls (compaction, title generation, sub-prompts without tools):
+
+- Declared tools dropped to `manage_task` only (`read_file` and all MCP tools stripped).
+- Note: `agy` still spawns plugin stdio MCP servers on startup even when `enable_mcp_tools: false`; spawning the side-call process without `AGY_ACP_BRIDGE_URL` avoids starting a local `McpBridge` server cleanly with zero stderr.
+- Cold startup to `session/set_model` took `1.10 s`, cold prompt `2.89 s`, and warm `session/close` -> `session/new` -> `session/set_model` -> `session/prompt` succeeded cleanly (~`2,440` input tokens).
+
+Result: Track D can ship `agy-plugin/agents/opencode-side.md` and keep a warm tool-free side-call process without starting `McpBridge`.
+
+### Spike S3: `agy acp --login` terminal auth
+
+- `agy acp --help` advertises `--login` ("Log in with Google interactively, then exit (ACP terminal auth)").
+- Verified under both non-TTY and PTY execution: prints the Google OAuth URL and waits on `Then paste the authorization code, or the full URL of the page you land on, and press Enter:`, exiting `1` on EOF/cancel.
+
+Result: Track D can advertise native OpenCode v2 `type: "command"` auth (`[agyPath, "acp", "--login"]`) when `agy` resolves, with `external` fallback when unavailable.
+
+Note (2026-12-15, issue #271): Superseded. OpenCode v2's `Integration.CommandMethod` spawns the command with `stdin: "ignore"` and stores stdout as `Credential.Key` (there is no `Credential.Command` type; OpenCode's own `claude-agent` integration uses `type: "external"`). In addition, `agy >= 1.5.28` replaced ACP terminal auth with unified `agy login`, causing `agy acp --login` to exit `1` when a unified Google session is active. Google login methods now always register as `type: "external"`.
+
+## Re-check on agy 1.5.26
+
+Date: 2026-12-08. OpenCode 2.4.6. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
+
+- Release delta (`1.5.23` through `1.5.26`):
+  - `initialize` reports `agentInfo.version` `1.5.26` and adds `sessionCapabilities.fork: {}`, `mcpCapabilities: { http: true }`, and `_meta.antigravity.autoReview: true` alongside existing capabilities (`loadSession`, `sessionCapabilities` resume/close/load/list/additionalDirectories, `auth.logout`, `_meta.antigravity.tier: true`, `_meta.antigravity.systemPrompt.append: true`). `authMethods` (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`) and `authenticate` tier (`g1-pro-tier`) unchanged.
+  - `session/new` returns 20 models, 4 modes, and 3 `configOptions` (`model`, `thought_level` including `xhigh`, `mode`). Unknown `sessionId` on `session/resume` returns JSON-RPC `-32002` (handled by `resumeOrOpen` in `src/acp/live-session.ts`).
+  - Rolling 5-hour usage limits (`1.5.25`+): `agy` stops without retrying on `"5-hour usage limit reached"`, `"5-hour third-party usage limit reached"`, and `"Usage limit reached"`, emitting visible step errors as `"\n⚠ %s\n"`. Updated `src/acp/errors.ts`, `src/acp/stream-map.ts`, and `src/acp/language-model.ts` to classify and surface these as `rate_limited` without claiming agy retried. Updated ToS messages (`1.5.24`/`1.5.25`) remain covered by `TOS_MARKER` verbatim.
+  - Deferred: `mcpCapabilities.http` migration and `session/fork` stay out of scope (`mcpServers: []` unchanged); extra `autoReview` permission metadata is ignored by `decidePermission`.
+- Quota CLI and models: both `agy -p /usage --output-format json` and `agy usage --output-format json` return `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time` (matches `opencode-quota`). `agy --output-format stream-json models` returns 20 models.
+- Restricted agent gating and Track C/D parity (`opencode-bridge` `1.1.0`, `agy plugin validate ./agy-plugin` passed):
+  - `agy acp --agent opencode` with bridge connected exposes only `read_file, call_mcp_tool, list_resources, read_resource, manage_task`.
+  - `agy acp --agent opencode-side` exposes only `manage_task` and reuses warm sessions cleanly.
+  - `agy acp --login < /dev/null` prints the Google OAuth URL and exits `1` on EOF.
+  - `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`: 3/3 passed (plain prompt `5692 ms`, echo bridge round-trip `10242 ms`, never lets `write_file` succeed `6146 ms`).
+- Permission shape and denied `read_file`: bridge `call_mcp_tool` permission shape unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denied out-of-workspace `read_file` still cancels sibling calls and ends the turn with `end_turn` (`failedCallsNudge` in `src/acp/language-model.ts` stays).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after allow with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`. Still 180 s (bridge soft-reply stays 170 s).
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `158.52 s`; `tools.opencode.sessionMove` succeeds in `2.80 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.5.27
+
+Date: 2026-12-09. OpenCode 2.5.0. Audited through ACP and CLI JSON outputs (no direct Code Assist calls).
+
+- Release delta (`1.5.27`):
+  - `initialize` reports `agentInfo.version` `1.5.27` and adds `agentCapabilities.promptCapabilities: { image: true, audio: true, embeddedContext: true }`. Other capabilities, `authMethods`, and the `authenticate` tier (`g1-pro-tier`) are unchanged. `initialize` also carries snake_case duplicates (`load_session`, `session_capabilities`, `mcp_capabilities`); the provider ignores them.
+  - `session/new` is unchanged (20 models, 4 modes, `configOptions` `model`, `thought_level`, `mode`). The `opencode` agent without the bridge still lists `read_file, manage_task`.
+  - Multimodal prompts, probed live on the `opencode` agent: inline `{ type: "audio", mimeType, data }` blocks work, and so do embedded `{ type: "resource", resource: { uri, mimeType, blob } }` blocks for `audio/wav`, `video/mp4`, and `application/pdf`. A `resource_link` to a `file://` URI makes agy call `read_file`, which the permission policy rejects, so the provider never sends `resource_link`. Malformed media returns JSON-RPC `-32602` with `Invalid prompt: prompt[N]: ...`.
+  - Provider changes: `src/acp/session-sync.ts` maps `audio/*` file parts to `audio` blocks and `video/*` and `application/pdf` file parts to embedded `resource` blocks (`file:///attachments/<name>`). Before `session/prompt`, `fitPromptBlocks` in `src/acp/process.ts` replaces every block type that `promptCapabilities` does not advertise with a text note (images are kept when agy advertises nothing, as before). The catalog input modalities are `text, image, audio, video, pdf`. `src/acp/errors.ts` classifies `-32602` `Invalid prompt` as non-retryable `invalid_prompt`.
+  - Other notes (403 classification, more than 64 steps `tool call id not found`, headless `PreToolUse` ask/deny, `/usage` crash on a missing reset timestamp) need no provider change.
+- Quota CLI and models: `agy -p /usage --output-format json` keeps `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time`. The `3p-5h` bucket can omit `reset_time`; `opencode-quota` already treats it as optional. `agy --output-format stream-json models` returns 20 models.
+- Restricted agent gating (`opencode-bridge` `1.1.0`, `agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning):
+  - `AGY_ACP_LIVE=1 npx vitest run test/acp/live.test.ts`: 3/3 passed (plain prompt, echo bridge round-trip, never lets `write_file` succeed).
+  - The `opencode-side` agent and `agy acp --login` were not re-checked.
+- Permission shape and denied `read_file`: the bridge `call_mcp_tool` permission shape is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). A denied out-of-workspace `read_file` still fails its sibling call and ends the turn with `end_turn` (4.76 s).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.00 s` after the claim with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s (bridge soft-reply stays 170 s). The probe must wait for the bridge client (`waitForClient`) before `session/prompt`, as `src/acp/live-session.ts` does; otherwise the model reports `call_mcp_tool` as unavailable.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `138.11 s`; `tools.opencode.sessionMove` succeeds in `4.25 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`: older agy versions advertise no `promptCapabilities`, so the provider sends them text notes instead of audio, video, and PDF blocks.
+
+## Configurable bridge tool timeout (agy 1.5.27, issue #251)
+
+Date: 2026-12-09. OpenCode 2.5.0.
+
+- agy MCP timeout: no `mcp_config.json` key changes agy's 180 s MCP call limit. `callToolTimeout` appears in the agy binary only as a Go method name (`McpClientSessionInstance.callToolTimeout`), and the agy MCP docs list no timeout field. A workspace plugin MCP server with a 30 s `sleep` tool, configured with `timeout: 5`, then `timeout_ms`, `callToolTimeout`, `toolTimeout`, and `timeout` all set to `5000`, still returned after about 30 s in every run. The bridge soft-reply therefore stays capped at 170 s.
+- Provider options: OpenCode passes provider config to the aisdk `sdk` hook as `event.options`. The v2 config `providers["google-agy-acp"].request.body.toolTimeout` and the v1 config `provider["google-agy-acp"].options.toolTimeout` both arrive there.
+- Provider change: `resolveSoftTimeoutMs` in `src/acp/tool-timeout.ts` reads `toolTimeout` (ms) from the provider options, then `OPENCODE_AGY_TOOL_TIMEOUT_MS`, else the 170 s default, clamped to 1-170 s. The knob can only shorten the wait before the bridge returns "Still running...".
+
+## Reads gated by OpenCode permissions (agy 1.5.27, issue #251)
+
+- Problem: agy auto-allows built-in `read_file` inside the workspace without a `session/request_permission`, so the plugin could not gate it and OpenCode rules such as `read *.env -> ask` never applied.
+- Spike: a workspace plugin agent with `tools: []` and `enable_mcp_tools: true` lists only `manage_task` (plus `call_mcp_tool` once the bridge connects); omitting `tools` falls back to agy's default set.
+- Change: the `opencode` agent ships `tools: []` (agy plugin `opencode-bridge` `1.2.0`), `read_file` left `ALLOWED_BUILTINS`, and `permission.ts` rejects every non-bridge request, including OpenCode tool-output files. The model reads with the OpenCode `read` tool through `call_mcp_tool`, so `permission.read` and `external_directory` apply. Tool signatures come from the tool index, not from the schema cache files.
+
+## Usage accounting and cache-hit invariants (agy 1.5.27)
+
+Audited across 233 live `session/prompt` turns in `AGY_ACP_DEBUG=1` logs (`gemini-4-neon-xhigh`, `gemini-4-neon-low`, `gemini-4-hydrogen-low`):
+
+- `PromptResult.usage.inputTokens` is non-cached input only: `totalTokens === inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens` held with zero difference on 233/233 turns (`outputTokens` includes `thoughtTokens`). `mapUsage` in `src/acp/stream-map.ts` therefore maps `inputTokens` directly to `noCache` and sums `inputTokens + cachedReadTokens + cachedWriteTokens` for `inputTokens.total`.
+- `PromptResult.usage` is cumulative over every internal LLM round inside the ACP turn: `sum(usage_update.used) === totalTokens` held with zero difference on 233/233 turns.
+- Parallel MCP tool calls from one LLM round are dispatched sequentially without emitting a new `usage_update` between siblings.
+- `LiveSession` (`src/acp/live-session.ts`) tracks `lastContextUsed` with a 5-minute TTL (`PROMPT_CACHE_TTL_MS`), consumes each positive `usage_update.used` once on the first `tool-calls` pause of a round (`cacheRead = min(prevUsed, used)`, `inputTokens = used - cacheRead`), emits empty usage for sibling calls in the same batch, and emits only the clamped residual (`max(0, real - emitted)`) at turn settle so per-step totals sum to `PromptResult.usage` and the final `finish` message stays at ~1x live context instead of triggering premature OpenCode auto-compaction.
+
+## `session/fork` and cache warming (agy 1.5.27, OpenCode 2.5.0)
+
+Date: 2026-12-09. Probed live on `agy 1.5.27` and audited against OpenCode `2.5.0` (`anomalyco/opencode` `WarmingPlugin` and `claude-agent` provider).
+
+- `session/fork` (advertised via `agentCapabilities.sessionCapabilities.fork: {}` in `agy >= 1.5.26`):
+  - Accepts `{ sessionId, cwd, mcpServers: [], _meta }` and returns a new UUID `sessionId` with a copy of the source session's full structured history (works cross-process and from `--agent opencode-side`). Unknown `sessionId` returns JSON-RPC `-32002`.
+  - Does not inherit `_meta.antigravity.systemPrompt.append` unless explicitly passed on the `session/fork` request.
+  - Because `agy` embeds `Conversation ID: <sessionId>` and `Artifact Directory Path: .../brain/<sessionId>` near the top of `<user_information>`, the new UUID always misses Gemini's prompt cache on turn 1 of any fork (live measurement: `S1 T2 = 8442`, `F1 T1 = 0`, `F1 T2 = 8750`, `S1 T3 = 8558` `cachedReadTokens`).
+- Provider implementation (`src/acp/process.ts`, `src/acp/live-session.ts`, `src/acp/language-model.ts`, `src/acp/session-sync.ts`, `src/acp/register.ts`, `src/acp/register-catalog.ts`):
+  - **Compaction and `ctx.session.generate` side calls**: when the primary session has a clean stored `SessionRecord` whose `messageHashes` are an exact prefix of `o.prompt` (and `authKey` matches and primary has no active turn), the warm `opencode-side` process calls `session/fork`, sends only the delta prompt, and closes the throwaway fork immediately after. Falls back to `session/new` + budgeted checkpoint replay on older `agy` (`!supportsFork`), prefix/auth mismatch, or `-32002` failure.
+  - **OpenCode forked sessions**: `model.request` reads `ctx.session.get({ sessionID }) -> fork.sessionID` into `x-opencode-agy-fork-source` (cached per session, cleared on `session.deleted`). On turn 1 of the child session, `runLocked` calls `session/fork` only when the parent record is clean, matches `fingerprint`, and is an exact prefix of the child's messages (tip-only guard: mid-conversation forks fall back to `session/new` + checkpoint replay because `agy` cannot truncate forked history).
+  - **Cache warming**: OpenCode `WarmingPlugin` fires `kind: "generate"` keep-alive pings and only stops on a cache miss when `cache.read < cache.write`. Because Gemini implicit caching reports `cachedWriteTokens: 0` and throwaway forks always hit `cachedReadTokens: 0`, global `warming: true` would bypass the miss detector and burn cold input tokens without refreshing the parent cache. `applyProviderRecord` (`src/acp/register-catalog.ts`) therefore defaults `settings.cache.warming = false` while preserving any explicit user override in OpenCode config.
+
+## Re-check on agy 1.5.28
+
+Date: 2026-12-10. OpenCode 2.5.1.
+
+- Release delta: `agent_message_chunk` and `agent_thought_chunk` now carry a step-keyed `messageId` string (`step-1`, `step-3`, ...; the message and thought chunks of one step share it, and the step counter continues in a forked session). `stream-map.ts` ignores the field. `agy acp` no longer auto-resumes unrelated interrupted conversations at startup (no plugin workaround existed). `NON_RETRYABLE_QUOTA_EXCEEDED` now fails immediately instead of being retried; `classifyAgyError` and `AGY_RATE_LIMIT_LINE` match it as `rate_limited`. The rest of the release is client-only (login and logout commands, terminal progress, usage indicators, proxy and MCP OAuth fixes).
+- `session/fork` with `_meta.jetbrains.air.fork.messageId`: forking at the first turn's `messageId` (`step-3`) gives a session that remembers only that turn, a tip fork (no `messageId`) keeps the full history, and the source session stays intact. An unknown id returns `-32602` (`fork point message "..." is not a message of this agent`); a numeric id returns `-32602` (`cannot unmarshal number ... of type string`). The provider still forks at the tip only; per-turn forks for mid-conversation OpenCode forks are left to a separate change.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.5.28`; `authenticate` `_meta.antigravity.tier` and the `session/new` keys (`sessionId`, `models`, `modes`, `configOptions`, `_meta`) are unchanged. `configOptions` are `model`, `thought_level`, `mode`.
+- Quota CLI and models: `agy -p /usage --output-format json` keeps `command.data.groups[].buckets[]` with `window`, `remaining_fraction`, and `reset_time`. The `3p-weekly` and `3p-5h` buckets omit `reset_time`, and missing `remaining_fraction` is now omitted instead of sent as zero; the opencode-quota `google-agy-acp` provider already skips such buckets. `agy models` lists 20 models.
+- Restricted agent gating: the `opencode` agent without the bridge lists only `manage_task`; `read_file` stays absent. The live suite (`AGY_ACP_LIVE=1`, 4 tests, including the `write_file` refusal and the fork test) passes in 38.84 s.
+- Permission shape: the bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). No denied built-in sibling check applies: the agent exposes no built-in that asks for permission.
+- MCP wait limit: a blocked bridge `tools/call` failed with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn` (188.78 s for the whole prompt). Still 180 s; the bridge soft-reply stays 170 s.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `151.02 s`; `tools.opencode.sessionMove` succeeds in `3.37 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Resume of interrupted and pendingTurn sessions
+
+Date: 2026-12-11. Restart while paused probed live on `agy 1.5.27` and `agy 1.5.28`; abort while paused then restart probed on `agy 1.5.28` (PR #256).
+
+- `runLocked` now calls `session/resume` for interrupted and `pendingTurn` records when `canResumeSession` accepts them, instead of `session/new` plus history replay. The former `!record.interrupted && !record.pendingTurn` guard (82fc29e) was precautionary, with no spike evidence behind it.
+- Restart while paused on a bridge MCP call: the record keeps `pendingTurn: true` and `deliveredCount`. After the `agy acp` process is killed, `session/resume` reuses the same agy session, the provider sends only the messages from `deliveredCount` on, and `cacheRead > 0`.
+- Abort while paused on a bridge MCP call: `session/cancel` plus rejecting the pending MCP call settles the turn (the live test waits up to 10 s). `markInterrupted` writes `interrupted: true` and `submittedHashes`, and clears `pendingTurn` and `deliveredCount`. After a process restart, `session/resume` reuses the same agy session, the model recalls earlier turns, `cacheRead > 0`, and the record ends with `interrupted: false`.
+- Fallbacks: an interrupted record whose `submittedHashes` are not a prefix of the prompt, or that has deferred steering not yet sent, opens `session/new` with full replay. A failed `session/resume` still falls back to `session/new`.
+- Live suite (`AGY_ACP_LIVE=1`, 6 tests, including both restart cases) passes in 95.17 s on `agy 1.5.28` with this PR merged into main.
+- Not probed below `agy 1.5.27`; `MIN_AGY_VERSION` stays `1.5.10` because resume errors fall back to `session/new`.
+
+## `location.shutdown` scope (OpenCode 2.4.5, issue #260)
+
+- Each OpenCode location runs its own plugin instance, but `ctx.event.subscribe` is host-wide: every instance receives every `location.shutdown`. The `@opencode/schema` 2.4.6 event carries `location: { directory, workspaceID? }` at the top level, not in `data`.
+- Before the fix, evicting one idle location (or `DELETE /api/debug/location`) disposed the `google-agy-acp` registration in every loaded location until reload.
+- `register.ts` now disposes only when `event.location` matches `ctx.location` (resolved directory and `workspaceID`). An event or context without a directory still counts as own, so hosts that omit `location` keep the old behaviour. `location.reload` emits `location.shutdown` for each location, so every instance still cleans up.
+
+## Unparked bridge tool calls (PR #259)
+
+Date: 2026-12-11. Source: PR #259 and its unit tests in `test/acp/language-model.test.ts` and `test/acp/mcp-bridge.test.ts`. Not reproduced in a live probe.
+
+- agy can emit a bridge `tool_call` (`call_mcp_tool`) and never park it: it neither sends `session/request_permission` for the call nor calls the MCP bridge. The call can arrive already `failed` or `completed`, can turn `failed` or `completed` in a later `tool_call_update`, or can stay open until `session/prompt` settles.
+- Before the fix, each such call reached OpenCode as a `tool-call` part. The step finished with `tool-calls`, OpenCode ran tools agy had abandoned, the next step came back as an empty reply, and the `PendingTools` entries leaked.
+- `live-session.ts` now holds bridge `tool-call` parts in `LiveTurn.pendingBridgeParts` and releases them in issue order once agy parks the call, either through a permission request or an MCP claim. A held call that turns `failed` or `completed` is removed from `PendingTools` and `callOrder`. A bridge `tool_call` that arrives already terminal never reaches OpenCode.
+- When `session/prompt` settles, held calls are dropped. Parked calls that agy never claimed go through `PendingTools.abandonById`, so OpenCode's result is delivered later as a late result.
+- The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes on `agy 1.5.29` with this PR merged into main, but it does not trigger this case. On an agy bump, rely on the unit tests for it.
+
+## Re-check on agy 1.5.29
+
+Date: 2026-12-11. OpenCode 2.5.1.
+
+- Release delta: client, UI, and security fixes only (`/diff` `f:`/`-f:` filters, transcript `c` copy, `<agent-embed>` rendering, `--remote-agent` 8 MiB limit, `mcp_config.json` `0600` permissions, `--json-schema` `$ref` blocking, `run_workflow` path/size checks, `gemini-3.1-flash-lite` default for direct `GEMINI_API_KEY`, `manage_task` finished-task kill no-op, plus Remote Control, auth, quota, symlink, and swarm fixes). No ACP protocol changes require provider edits.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.5.29` with `protocolVersion` `1` and unchanged capabilities (`loadSession`, `promptCapabilities` `{ image: true, audio: true, embeddedContext: true }`, `sessionCapabilities` `{ resume, close, load, list, additionalDirectories, fork }`, `mcpCapabilities` `{ http: true }`, `auth.logout`, `_meta.antigravity` `{ tier, systemPrompt.append, autoReview }`) and `authMethods` (`oauth-personal`, `gemini-api-key`, `agent-platform`). `authenticate` (`oauth-personal`) returns `_meta.antigravity.tier` `g1-pro-tier`. `session/new` returns `sessionId`, 20 models, 4 modes (`default`, `accept-edits`, `auto`, `plan`), 3 `configOptions` (`model`, `thought_level`, `mode`), and `_meta`; `session/fork` returns the same keys, and chunks carry a step-keyed `messageId` (`step-1`).
+- Quota CLI and models: `agy -p /usage --output-format json` and `agy usage --output-format json` keep `command.data.groups[].buckets[]` (`window`, `remaining_fraction`, optional `reset_time`; `3p-5h` still omits `reset_time`). `agy --output-format stream-json models` lists 20 models.
+- Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `68.96 s` (after one initial `cacheRead > 0` miss on the aborted-pending resume test).
+- Permission shape: the bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`).
+- MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after the claim (`189.12 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `154.98 s` (`end_turn`); `tools.opencode.sessionMove` succeeds in `1.92 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.5.30
+
+Date: 2026-12-13. OpenCode 2.5.1.
+
+- Release delta and ACP additions:
+  - **Per-round cumulative `turnUsage` on `usage_update` (undocumented in release notes)**: `initialize` adds `agentCapabilities._meta.antigravity.turnUsage: true`. After each LLM round, `usage_update` now includes `_meta.antigravity.turnUsage` (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`), cumulative within the active `session/prompt` turn and reset at the start of the next turn (probed on multi-round/multi-turn `gemini-4-neon-low` and `claude-sonnet-5-5-low`; final round matches `PromptResult.usage` identically, and per-round deltas satisfy `delta(input + cachedRead + cachedWrite + output) == used`). `live-session.ts` now consumes `_meta.antigravity.turnUsage` deltas in `takeStepUsage()` and subtracts all 5 emitted counters in `reconcileTurnUsage()`, falling back to the `used` heuristic on `agy < 1.5.30`.
+  - **Saved `settings.json` `permissions` in `agy acp`**: `agy acp` now honors saved `permissions` rules (`allow`, `deny`, `ask`) from `settings.json` (plus isolated per-field decoding). `allow` on `opencode-bridge_bridge` still parks calls via `markClaimed()`, and `deny` drops unparked bridge calls cleanly via `dropUnparkedBridgeCall()` (PR #259). Caveat: a user-saved `allow` rule for a foreign agy MCP server (or `mcp(*)`) bypasses `session/request_permission` and is classified as `foreign-mcp` (`providerExecuted: true`) rather than `violation`.
+  - **Other release changes**: `AGY_ADC_AUTH` / pay-as-you-go sessions now fetch live model catalog and feature config by default (with static fallback when disabled; flows automatically through `binary.ts` and `process.ts`). Outbound Streamable HTTP MCP / MCP OAuth `User-Agent` changed to `antigravity-client/<version>` (no impact on stdio `bridge-proxy.mjs`). Remaining changes are client, UI, and security fixes.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.5.30` with `protocolVersion` `1`, `authMethods` (`oauth-personal`, `gemini-api-key`, `agent-platform`), and existing capabilities (`loadSession`, `promptCapabilities` `{ image: true, audio: true, embeddedContext: true }`, `sessionCapabilities` `{ resume, close, load, list, additionalDirectories, fork }`, `mcpCapabilities` `{ http: true }`, `auth.logout`, `_meta.antigravity` `{ tier, systemPrompt.append, autoReview, turnUsage }`). `authenticate` (`oauth-personal`) returns `_meta.antigravity.tier` `g1-pro-tier`. `session/new` and `session/fork` keep the same keys (`sessionId`, 20 models, 4 modes `default`/`accept-edits`/`auto`/`plan`, 3 `configOptions` `model`/`thought_level`/`mode`, `_meta`), and chunks keep `messageId` (`step-1`).
+- Quota CLI and models: `agy -p /usage --output-format json` and `agy usage --output-format json` keep `command.data.groups[].buckets[]` (`window`, `remaining_fraction`, optional `reset_time`; `3p-5h` still omits `reset_time`). Note: `agy 1.5.30` also handles informational-only usage groups without metered buckets (for example shared-pool Workspace plans). `agy --output-format stream-json models` lists 20 models.
+- Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `58.59 s`.
+- Permission shape and sibling deny: bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denying the first of two parallel calls still sends one permission request, emits the sibling as `tool_call` already `status: "failed"` with empty output, and ends the turn with `end_turn`.
+- MCP wait limit: a blocked bridge `tools/call` failed `180.01 s` after the claim (`185.38 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- antigravity-cli#1684: `systemPrompt.append` containing the pre-2.4.0 OpenCode Code Mode session move tool name still fails with `RESOURCE_EXHAUSTED (code 429)` after `153.68 s` (`end_turn`); `tools.opencode.sessionMove` succeeds in `1.74 s`. README note stays unchanged.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.5.31
+
+Date: 2026-12-15. OpenCode 2.5.1.
+
+- Release delta and ACP additions:
+  - **`/usage` advertised as an ACP command**: after `session/new`, `available_commands_update` lists `plan`, `learn`, `reverse-engineer-anything`, and `usage` (`Show session token usage and account quota`). `StreamMapper.map()` ignores `available_commands_update` (default branch, no parts), so no change is needed.
+  - **Turns settle on cancel and close**: `session/cancel` mid-turn resolves the prompt with `stopReason: "cancelled"` about 13 ms later, after a final `usage_update` carrying `_meta.antigravity.turnUsage`; a follow-up prompt on the same session ends with `end_turn`. `session/close` during an in-flight turn returns `{}` and the prompt resolves within 8 ms with `stopReason: "cancelled"` and no `usage` (earlier versions could hang). A prompt on a closed session fails with JSON-RPC `-32002` `Session not found: <id>`; the pool never prompts after `closeSession()`, which drops update handlers first. The `CANCEL_SETTLE_TIMEOUT_MS` restart path in `language-model.ts` should fire less often.
+  - **Empty video attachments rejected up front**: an embedded `resource` with `mimeType: video/mp4` and an empty payload fails `session/prompt` with `-32602` `Invalid prompt: prompt[1]: resource file:///tmp/empty.mp4: invalid video/mp4 payload: empty MP4/MOV container: zero duration in 'mvhd' atom`. `classifyAgyError()` maps it to `invalid_prompt` with the existing "Remove or shrink the attached file" hint.
+  - **Other release changes**: non-default model families use the server default reasoning effort (the provider sends no effort); persistent wildcard permission grants are stricter (the provider answers only `allow_once`/`reject_once`). Remaining changes are client, UI, and security fixes.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.5.31` with `protocolVersion` `1`, the same `authMethods` (`oauth-personal`, `gemini-api-key`, `agent-platform`) and capabilities (`promptCapabilities` `{ image, audio, embeddedContext }`, `sessionCapabilities` `{ resume, close, load, list, additionalDirectories, fork }`, `_meta.antigravity` `{ tier, systemPrompt.append, autoReview, turnUsage }`). `authenticate` (`oauth-personal`) returns tier `g1-pro-tier`. `session/new` keeps the same keys (`sessionId`, 20 models, 4 modes `default`/`accept-edits`/`auto`/`plan`, 3 `configOptions` `model`/`thought_level`/`mode`, `_meta`), and chunks keep `messageId` (`step-N`). Stop reasons are unchanged.
+- Quota CLI and models: `agy -p /usage --output-format json` keeps `command.data.groups[].buckets[]` (`id`, `name`, `window` `weekly`/`5h`, `remaining_fraction`, optional `reset_time`; the Claude and GPT `5h` bucket still omits `reset_time`). `agy --output-format stream-json models` lists 20 models.
+- Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning plus a new informational "no logo" note): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `65.68 s`.
+- Permission shape and sibling deny: bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denying the first of two parallel calls still sends one permission request, emits the sibling as `tool_call` already `status: "failed"` with empty output, and ends the turn with `end_turn`.
+- MCP wait limit: a blocked bridge `tools/call` failed `180.02 s` after the permission grant (`187.70 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- Auth findings (issue #271): `initialize.authMethods` lists only `oauth-personal`, `gemini-api-key`, and `agent-platform` (`oauth-business` was removed when `agy 1.5.28` introduced unified `agy login`). Live ACP test on `agy 1.5.31` confirmed `authenticate({ methodId: "oauth-personal" })` succeeds while `authenticate({ methodId: "oauth-business" })` fails with JSON-RPC `-32602` (`Unsupported auth method: "oauth-business"`). OpenCode v2 `type: "command"` integration methods run with `stdin: "ignore"` and persist stdout as `Credential.Key`, so Google login uses `type: "external"` (`agy login`, or `agy` on older versions) and `process.ts` maps `oauth-business` to `oauth-personal` whenever `initialize.authMethods` omits `oauth-business` and advertises `oauth-personal`.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.5.32
+
+Date: 2026-12-16. OpenCode 2.5.1.
+
+- Release delta and ACP additions:
+  - **Hard quota classification (`third-party quota reached`)**: `agy` now treats `third-party quota reached` (and `individual quota reached` in `IsHardQuotaExhaustedMessage`) as hard quota exhaustion instead of a transient rate limit even when structured metadata is absent. Updated `classifyAgyError()` (`src/acp/errors.ts`), `AGY_RATE_LIMIT_LINE` (`src/acp/stream-map.ts`), and the non-retry hint in `language-model.ts` (`usage limit reached|quota reached|NON_RETRYABLE_QUOTA_EXCEEDED`) so these failures classify as `rate_limited` without falsely claiming `agy already retried`.
+  - **Binary media validation (PDF prompts and MCP responses)**: an embedded `resource` with `mimeType: application/pdf` and an invalid payload fails `session/prompt` up front with `-32602` `Invalid prompt: prompt[1]: resource file:///tmp/bogus.pdf: invalid application/pdf payload: invalid or corrupt PDF: missing %PDF- header`; `classifyAgyError()` already maps it to `invalid_prompt`. An MCP tool result containing malformed `image/jpg` is offloaded to disk (`[Resource offloaded to file:///...media_0.jpg]`) instead of breaking subsequent turns, and the turn completes cleanly with `end_turn`.
+  - **`session/list` `cwd` filter**: `session/list` with a valid absolute `cwd` returns matching sessions, while a relative path fails with `-32602` (`Invalid cwd "relative/path": must be an absolute path`). The provider never calls `session/list`.
+  - **`AGY_CLI_AUTO_COMPACT_OVERRIDE`**: honored per ACP session against the active model context window (probed live with `AGY_CLI_AUTO_COMPACT_OVERRIDE=50000`, completing cleanly). The provider inherits `process.env` unchanged into `agy acp`, so user overrides pass through.
+  - **Account eligibility refusals & other changes**: eligibility refusal messages drop the `Eligibility check failed: PERMISSION_DENIED (code 403):` prefix and append `"Run /logout to sign in with another account."`; `TOS_MARKER` substring detection in `src/acp/errors.ts` is unaffected. `AGY_ADC_AUTH` adds a 30 s fallback timeout and default-config fallback (transparent to `agent-platform`). MDM `admin_settings.json` and remaining changes are client, UI, Remote Control, and security fixes.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.5.32` with `protocolVersion` `1`, the same `authMethods` (`oauth-personal`, `gemini-api-key`, `agent-platform`) and capabilities (`promptCapabilities` `{ image, audio, embeddedContext }`, `sessionCapabilities` `{ resume, close, load, list, additionalDirectories, fork }`, `mcpCapabilities` `{ http: true }`, `auth` `{ logout: {} }`, `_meta.antigravity` `{ tier, systemPrompt.append, autoReview, turnUsage }`). `authenticate` (`oauth-personal`) returns tier `g1-pro-tier`. `session/new` keeps the same keys (`sessionId`, 20 models, 4 modes `default`/`accept-edits`/`auto`/`plan`, 3 `configOptions` `model`/`thought_level`/`mode`, `_meta`), `available_commands_update` lists `plan`, `learn`, `reverse-engineer-anything`, `usage`, and chunks keep `messageId` (`step-N`). Stop reasons are unchanged.
+- Quota CLI and models: `agy -p /usage --output-format json` keeps `command.data.groups[].buckets[]` (`id`, `name`, `window` `weekly`/`5h`, `remaining_fraction`, optional `reset_time`; `3p-5h` still omits `reset_time`). `agy --output-format stream-json models` lists 20 models.
+- Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning plus the informational "no logo" note): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `59.66 s`.
+- Permission shape and sibling deny: bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denying the first of two parallel calls still sends one permission request, emits the sibling as `tool_call` already `status: "failed"` with empty output, and ends the turn with `end_turn`.
+- MCP wait limit: a blocked bridge `tools/call` failed `180.02 s` after the permission grant (`180.01 s` after bridge claim, `190.30 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- `MIN_AGY_VERSION` stays `1.5.10`.
+
+## Re-check on agy 1.6.0
+
+Date: 2026-12-18. OpenCode 2.6.3.
+
+- Release delta and ACP/MCP impact:
+  - **Auto mode `readOnlyHint` approval**: Auto mode on consumer accounts now auto-approves MCP tool calls when the server advertises `readOnlyHint: true` and not `destructiveHint: true`. `applySelections()` (`src/acp/process.ts`) enforces `mode: "default"` on every ACP session and `McpBridge` (`src/acp/mcp-bridge.ts`) emits no `readOnlyHint` annotations, so the bridge is unaffected.
+  - **MCP sorting and hardening**: enabled MCP tools are sorted deterministically by name (aligning with `sortTools()` in `src/acp/session-sync.ts`). Unsafe server/tool names (path separators, traversal segments, control characters) are rejected in MCP state caches (`isSafeServerStateName`), and reserved internal compaction metadata keys are stripped from untrusted MCP tool responses. `opencode-bridge_bridge` and OpenCode tool names use safe identifiers and `McpBridge` returns only `{ content, isError? }`.
+  - **Vertex AI / ADC MIME filtering**: `agy` stops inlining six unsupported `application/*` text MIME types under Application Default Credentials. `fileBlock()` (`src/acp/session-sync.ts`) already embeds only `image/*`, `audio/*`, `video/*`, and `application/pdf`, omitting other `application/*` attachments.
+  - **Other changes**: Agent View (`agy agentview`), shared local server (`agy server`), Web UI (`--hub`), custom themes, `/btw`, voice dictation, `/swarm`, startup hook discovery, and Web UI `"Model quota reached"` banners are client/UI/Remote Control changes. Binary symbol diff against `1.5.32` confirms `cli/acp/` only added `acp.buildLSConfig` plus internal `serverTurns` `PersistentAgent*` -> `Bot*` renames and Remote Control helpers, with no ACP JSON-RPC handler or quota error string changes; `agy acp --help` flags are unchanged.
+- Session surface: `initialize` reports `Antigravity ACP Server` `1.6.0` with `protocolVersion` `1`, the same `authMethods` (`oauth-personal`, `gemini-api-key`, `agent-platform`) and capabilities (`promptCapabilities` `{ image, audio, embeddedContext }`, `sessionCapabilities` `{ resume, close, load, list, additionalDirectories, fork }`, `mcpCapabilities` `{ http: true }`, `auth` `{ logout: {} }`, `_meta.antigravity` `{ tier, systemPrompt.append, autoReview, turnUsage }`). `authenticate` (`oauth-personal`) returns tier `g1-pro-tier`. `session/new`, `session/fork`, `session/resume`, and `session/close` keep the same shapes (`sessionId`, 19 models, 4 modes `default`/`accept-edits`/`auto`/`plan`, 3 `configOptions` `model`/`thought_level`/`mode`, `_meta`), `available_commands_update` lists `plan`, `learn`, `reverse-engineer-anything`, `usage`, chunks keep `messageId` (`step-N`), and `usage_update` keeps `_meta.antigravity.turnUsage`. Stop reasons are unchanged.
+- Quota CLI and models: both `agy usage --json` and `agy -p /usage --output-format json` keep `command.data.groups[].buckets[]` (`id`, `name`, `window` `weekly`/`5h`, `remaining_fraction`, optional `reset_time`; `3p-weekly` and `3p-5h` omit `reset_time`). `agy --output-format stream-json models` lists 19 models.
+- Restricted agent gating (`agy plugin validate ./agy-plugin` passed with the expected `__NODE_PATH__` placeholder warning plus the informational "no logo" note; summary now includes `themes 0`): without the bridge, `opencode` exposes only `manage_task`; with the bridge connected, it exposes `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (`read_file` stays absent). `opencode-side` exposes only `manage_task`. The live suite (`AGY_ACP_LIVE=1`, 6 tests) passes in `1m6s`.
+- Permission shape and sibling deny: bridge `call_mcp_tool` request is unchanged (`ServerName: opencode-bridge_bridge`, options `allow`/`allow_once` and `deny`/`reject_once`). Denying the first of two parallel calls still sends one permission request, emits the sibling as `tool_call` already `status: "failed"` with empty output, and ends the turn with `end_turn`.
+- MCP wait limit: a blocked bridge `tools/call` failed `180.03 s` after the permission grant and bridge claim (`186.75 s` total) with `MCP tool call to server "opencode-bridge_bridge" timed out after 3m0s: context deadline exceeded`, then `end_turn`. Still 180 s; the bridge soft-reply stays 170 s.
+- `MIN_AGY_VERSION` stays `1.5.10`.

@@ -13,6 +13,7 @@ import {
   createAgyPluginInstaller,
   ensureAgyPlugin,
   materializeAgyPlugin,
+  parsePluginListState,
   type AgyPluginStamp,
 } from "../../src/acp/agy-plugin";
 
@@ -89,33 +90,55 @@ afterEach(() => {
 });
 
 describe("template", () => {
+  function parseFrontmatter(md: string) {
+    const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(md);
+    expect(match).not.toBeNull();
+    const front: Record<string, unknown> = {};
+    for (const line of match![1]!.split("\n")) {
+      const [k, ...rest] = line.split(":");
+      const v = rest.join(":").trim();
+      if (v === "true") front[k!] = true;
+      else if (v === "false") front[k!] = false;
+      else if (v.startsWith("[")) front[k!] = v.slice(1, -1).split(",").map((s) => s.trim()).filter(Boolean);
+      else front[k!] = v;
+    }
+    return { front, body: match![2]! };
+  }
+
   it("template_matches_contract", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
+    expect(AGY_PLUGIN_VERSION).toBe("1.2.0");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
-    const md = fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8");
-    const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(md);
-    expect(match).not.toBeNull();
-    const front: Record<string, unknown> = {};
-    for (const line of match![1].split("\n")) {
-      const [k, ...rest] = line.split(":");
-      const v = rest.join(":").trim();
-      if (v === "true") front[k] = true;
-      else if (v === "false") front[k] = false;
-      else if (v.startsWith("[")) front[k] = JSON.parse(v);
-      else front[k] = v;
-    }
-    expect(front).toMatchObject({
+    const primary = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8"));
+    expect(primary.front).toMatchObject({
       name: "opencode",
       mainAgent: true,
       subagent: false,
       enable_mcp_tools: true,
       tools: [],
     });
-    expect(match![2]).toContain("call_mcp_tool");
-    expect(match![2]).toContain("opencode-bridge_bridge");
+    expect(primary.body).toContain("call_mcp_tool");
+    expect(primary.body).toContain("opencode-bridge_bridge");
+    expect(primary.body).toMatch(/system prompt/i);
+    expect(primary.body).toContain("OpenCode `read`");
+    expect(primary.body).not.toMatch(/read_file/);
+    expect(primary.body).not.toContain("opencode-bridge_bridge/<tool>.json");
+    expect(primary.body).not.toMatch(/before the first call/i);
+    expect(primary.body).not.toContain(String.fromCharCode(0x2014));
+
+    const side = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode-side.md"), "utf8"));
+    expect(side.front).toMatchObject({
+      name: "opencode-side",
+      mainAgent: true,
+      subagent: false,
+      enable_mcp_tools: false,
+      tools: [],
+    });
+    expect(side.body).toMatch(/text only/i);
+    expect(side.body).toMatch(/never call tools/i);
 
     const mcp = JSON.parse(fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8"));
     expect(Object.keys(mcp.mcpServers)).toEqual(["bridge"]);
@@ -139,10 +162,13 @@ describe("materializeAgyPlugin", () => {
     const raw = fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8");
     const cfg = JSON.parse(raw);
     expect(cfg.mcpServers.bridge.command).toBe("/usr/bin/node");
+    // The shared global plugin never carries a per-user tool timeout.
+    expect(Object.keys(cfg.mcpServers.bridge).sort()).toEqual(["args", "command"]);
     const proxy = cfg.mcpServers.bridge.args[0] as string;
     expect(path.isAbsolute(proxy)).toBe(true);
     expect(proxy.endsWith("bridge-proxy.mjs")).toBe(true);
     expect(fs.existsSync(proxy)).toBe(true);
+    expect(fs.existsSync(path.join(dir, "agents", "opencode-side.md"))).toBe(true);
     expect(raw).not.toContain("__NODE_PATH__");
     expect(raw).not.toContain("__PROXY_PATH__");
     // idempotent
@@ -181,6 +207,37 @@ describe("bridgeLaunchEnv", () => {
 
   it("needs no env under node", () => {
     expect(bridgeLaunchEnv({ node: "24.0.0" })).toBeUndefined();
+  });
+});
+
+describe("parsePluginListState", () => {
+  it("detects enabled bullet entry", () => {
+    expect(parsePluginListState("Installed plugins:\n- opencode-bridge (enabled, 1.0.2)\n")).toBe("enabled");
+  });
+
+  it("detects disabled bullet entry", () => {
+    expect(parsePluginListState("Installed plugins:\n- opencode-bridge (disabled, 1.0.2)\n")).toBe("disabled");
+  });
+
+  it("detects bare plugin name as enabled", () => {
+    expect(parsePluginListState("opencode-bridge\n")).toBe("enabled");
+  });
+
+  it("handles asterisk bullet, parens without space, CRLF, and uppercase DISABLED", () => {
+    expect(parsePluginListState("  * opencode-bridge(DISABLED, 1.0.2)\r\n")).toBe("disabled");
+  });
+
+  it("does not match plugin names that only share a prefix", () => {
+    expect(parsePluginListState("- opencode-bridge-other (enabled, 1.0.0)\n")).toBe("missing");
+  });
+
+  it("returns missing on empty output", () => {
+    expect(parsePluginListState("")).toBe("missing");
+  });
+
+  it("ignores the word disabled when it is part of the plugin name", () => {
+    expect(parsePluginListState("- disabled-helper (enabled, 1.0.0)\n", "disabled-helper")).toBe("enabled");
+    expect(parsePluginListState("- disabled-helper (disabled, 1.0.0)\n", "disabled-helper")).toBe("disabled");
   });
 });
 
@@ -304,5 +361,47 @@ describe("ensureAgyPlugin", () => {
     const bad: ExecFn = (file, args, opts) =>
       args[1] === "install" ? Promise.reject(new Error("spawn ENOENT")) : exec(file, args, opts);
     await expect(ensureAgyPlugin({ ...base(), exec: bad })).rejects.toThrow(/spawn ENOENT/);
+  });
+
+  it("enables_disabled_plugin_when_up_to_date", async () => {
+    const first = await ensureAgyPlugin(base());
+    const calls: string[][] = [];
+    const customExec: ExecFn = async (file, args, opts) => {
+      calls.push([...args]);
+      if (args[1] === "list") {
+        return { stdout: `Installed plugins:\n- opencode-bridge (disabled, ${AGY_PLUGIN_VERSION})\n`, stderr: "" };
+      }
+      if (args[1] === "enable") {
+        return { stdout: "", stderr: "" };
+      }
+      return exec(file, args, opts);
+    };
+    const r = await ensureAgyPlugin({ ...base(), exec: customExec });
+    expect(r).toEqual({ status: "updated", dir: first.dir, version: AGY_PLUGIN_VERSION });
+    expect(calls).toEqual([
+      ["plugin", "list"],
+      ["plugin", "enable", "opencode-bridge"],
+    ]);
+  });
+
+  it("reinstalls_disabled_plugin_when_enable_fails", async () => {
+    await ensureAgyPlugin(base());
+    const calls: string[][] = [];
+    const customExec: ExecFn = async (file, args, opts) => {
+      calls.push([...args]);
+      if (args[1] === "list") {
+        return { stdout: `- opencode-bridge (disabled, ${AGY_PLUGIN_VERSION})\n`, stderr: "" };
+      }
+      if (args[1] === "enable") {
+        throw new Error("open /plugin in the interactive CLI");
+      }
+      return exec(file, args, opts);
+    };
+    const r = await ensureAgyPlugin({ ...base(), exec: customExec });
+    expect(r.status).toBe("updated");
+    expect(calls.map((c) => c[1])).toEqual(["list", "enable", "uninstall", "install"]);
+    expect(calls[1]).toEqual(["plugin", "enable", "opencode-bridge"]);
+    expect(calls[2]).toEqual(["plugin", "uninstall", "opencode-bridge"]);
+    expect(calls[3]).toEqual(["plugin", "install", r.dir]);
   });
 });

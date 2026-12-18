@@ -6,11 +6,14 @@ import { describe, expect, it } from "vitest";
 import { MAX_PROMPT_BYTES } from "../../src/acp/constants";
 import {
   SessionStore,
+  canResumeSession,
+  decideForkDelta,
   decideSync,
   fingerprintOf,
   hashMessage,
   renderCheckpoint,
   renderToolIndex,
+  trailingUserStartIndex,
   type SessionRecord,
 } from "../../src/acp/session-sync";
 
@@ -77,13 +80,28 @@ describe("hashMessage / fingerprintOf", () => {
     const t1 = { name: "a", inputSchema: {} };
     const t2 = { name: "b", inputSchema: {} };
     const A = { method: "api", identity: "x" };
-    const base = fingerprintOf("s", [t1, t2], A, "m");
-    expect(fingerprintOf("s", [t2, t1], A, "m")).toBe(base);
-    expect(fingerprintOf("s2", [t1, t2], A, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1], A, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" }, "m")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], A, "m2")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" }, "m")).not.toBe(base);
+    expect(fingerprintOf).toHaveLength(4);
+    const base = fingerprintOf("s", [t1, t2], A);
+    expect(fingerprintOf("s", [t2, t1], A)).toBe(base);
+    expect(fingerprintOf("s2", [t1, t2], A)).not.toBe(base);
+    expect(fingerprintOf("s", [t1], A)).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" })).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" })).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], A, "/tmp/dir-a")).not.toBe(base);
+  });
+
+  it("fingerprint includes cwd when provided and matches omitted vs undefined", () => {
+    const t1 = { name: "a", inputSchema: {} };
+    const A = { method: "api", identity: "x" };
+    const omitted = fingerprintOf("s", [t1], A);
+    const explicitUndefined = fingerprintOf("s", [t1], A, undefined);
+    const dirA = fingerprintOf("s", [t1], A, "/tmp/dir-a");
+    const dirB = fingerprintOf("s", [t1], A, "/tmp/dir-b");
+
+    expect(explicitUndefined).toBe(omitted);
+    expect(dirA).not.toBe(omitted);
+    expect(dirB).not.toBe(dirA);
+    expect(fingerprintOf("s", [t1], A, "/tmp/dir-a")).toBe(dirA);
   });
 });
 
@@ -105,9 +123,40 @@ describe("renderCheckpoint / renderToolIndex", () => {
     expect(out.endsWith("</conversation-checkpoint>")).toBe(true);
     expect(out).toContain("[user]");
     expect(out).toContain("[assistant]");
+    expect(out).toContain("hi");
+    expect(out).not.toContain("thinking");
     expect(out).toContain('[tool-call:grep id=c1] {"q":1}');
     expect(out).toContain("[tool:grep id=c1]");
     expect(out).toContain("found");
+  });
+
+  it("omits assistant reasoning parts and skips reasoning-only assistant messages", () => {
+    const out = renderCheckpoint([
+      user("hello"),
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "secret-only-thought" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "mixed-thought" },
+          { type: "text", text: "visible reply" },
+        ],
+      },
+    ]);
+    expect(out).not.toContain("secret-only-thought");
+    expect(out).not.toContain("mixed-thought");
+    expect(out).toContain("visible reply");
+    expect(out.match(/\[assistant\]/g)).toHaveLength(1);
+
+    const reasoningOnly = renderCheckpoint([
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "only-thinking" }],
+      },
+    ]);
+    expect(reasoningOnly).toBe("<conversation-checkpoint>\n\n</conversation-checkpoint>");
   });
 
   it("renders user files and system messages", () => {
@@ -121,15 +170,60 @@ describe("renderCheckpoint / renderToolIndex", () => {
   });
 
   it("tool index lists tools and bridge name", () => {
-    const tools = [
-      { name: "alpha", description: "First line\nsecond", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+    const out = renderToolIndex([
+      { name: "alpha", description: "First line\nsecond", inputSchema: {} },
       { name: "beta", inputSchema: {} },
-    ];
-    const out = renderToolIndex(tools);
+    ]);
     expect(out).toContain("call_mcp_tool");
     expect(out).toContain("opencode-bridge_bridge");
-    expect(out.split("\n").slice(1).map((line) => JSON.parse(line))).toEqual(tools);
+    expect(out).toContain("- alpha: First line");
+    expect(out).not.toContain("second");
+    expect(out.match(/beta/g)).toHaveLength(1);
     expect(renderToolIndex([])).toBe("");
+  });
+
+  it("tool index steers all reads to the OpenCode read tool", () => {
+    const out = renderToolIndex([{ name: "read", inputSchema: {} }]);
+    expect(out).toContain("Read files with the OpenCode read tool through call_mcp_tool; agy built-in read_file is disabled.");
+    expect(out).not.toContain("inside the workspace");
+    expect(out).toContain("OpenCode read tool");
+  });
+
+  it("tool index shows argument shapes", () => {
+    const out = renderToolIndex([
+      {
+        name: "compress",
+        description: "Collapse a range.\nmore",
+        inputSchema: {
+          type: "object",
+          properties: {
+            topic: { type: "string" },
+            content: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { startId: { type: "string" }, endId: { type: "string" } },
+                required: ["startId", "endId"],
+              },
+            },
+          },
+          required: ["topic", "content"],
+        },
+      },
+    ]);
+    expect(out).toContain("- compress(topic: string, content: [{startId: string, endId: string}]): Collapse a range.");
+    expect(out).toContain("Arguments");
+  });
+
+  it("tool index sorts tools by name for a deterministic prompt prefix", () => {
+    const a = { name: "alpha", description: "A", inputSchema: {} };
+    const b = { name: "beta", description: "B", inputSchema: {} };
+    const c = { name: "gamma", description: "G", inputSchema: {} };
+    const out1 = renderToolIndex([c, a, b]);
+    const out2 = renderToolIndex([b, c, a]);
+    expect(out1).toBe(out2);
+    expect(out1.indexOf("- alpha:")).toBeLessThan(out1.indexOf("- beta:"));
+    expect(out1.indexOf("- beta:")).toBeLessThan(out1.indexOf("- gamma:"));
   });
 });
 
@@ -264,10 +358,70 @@ describe("decideSync", () => {
     expect(d.blocks[1]).toEqual({ type: "text", text: "c" });
   });
 
-  it("user plus tool mix yields catch-up", () => {
+  it("continue with tool results followed by user steering messages", () => {
     const hist = [user("a")];
-    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", { type: "text", value: "r" }), user("q")], "fp");
-    expect(d.kind).toBe("catch-up");
+    const single = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c1", "n", { type: "text", value: "r1" }), user("steer")],
+      "fp",
+    );
+    expect(single).toEqual({
+      kind: "continue",
+      toolResults: [{ toolCallId: "c1", outcome: { text: "r1", isError: false } }],
+      blocks: [{ type: "text", text: "steer" }],
+    });
+
+    const multi = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        toolMsg("c1", "n1", { type: "text", value: "r1" }),
+        toolMsg("c2", "n2", { type: "error-text", value: "bad" }),
+        user("steer 1"),
+        user("steer 2"),
+      ],
+      "fp",
+    );
+    expect(multi).toEqual({
+      kind: "continue",
+      toolResults: [
+        { toolCallId: "c1", outcome: { text: "r1", isError: false } },
+        { toolCallId: "c2", outcome: { text: "bad", isError: true } },
+      ],
+      blocks: [
+        { type: "text", text: "steer 1" },
+        { type: "text", text: "steer 2" },
+      ],
+    });
+  });
+
+  it("non-steering user and tool mixes still yield catch-up", () => {
+    const hist = [user("a")];
+    const userThenTool = decideSync(
+      rec(hist),
+      [...hist, user("q"), toolMsg("c", "n", { type: "text", value: "r" })],
+      "fp",
+    );
+    expect(userThenTool.kind).toBe("catch-up");
+
+    const toolAsstUser = decideSync(
+      rec(hist),
+      [...hist, toolMsg("c", "n", { type: "text", value: "r" }), asst("mid"), user("q")],
+      "fp",
+    );
+    expect(toolAsstUser.kind).toBe("catch-up");
+
+    const toolUserTool = decideSync(
+      rec(hist),
+      [
+        ...hist,
+        toolMsg("c1", "n", { type: "text", value: "r1" }),
+        user("q"),
+        toolMsg("c2", "n", { type: "text", value: "r2" }),
+      ],
+      "fp",
+    );
+    expect(toolUserTool.kind).toBe("catch-up");
   });
 
   it("catch-up ending in non-user keeps single checkpoint block", () => {
@@ -315,7 +469,33 @@ describe("decideSync", () => {
       { type: "image", data: "AQID", mimeType: "image/png" },
       { type: "image", data: "QUJD", mimeType: "image/jpeg" },
       { type: "text", text: "[image url: https://x.test/a.gif]" },
-      { type: "text", text: "[file omitted: application/pdf]" },
+      { type: "resource", resource: { uri: "file:///attachments/attachment", mimeType: "application/pdf", blob: "AA" } },
+    ]);
+  });
+
+  it("converts audio, video and pdf attachments and notes the rest", () => {
+    const d = decideSync(undefined, [
+      {
+        role: "user",
+        content: [
+          { type: "file", mediaType: "audio/wav", data: new Uint8Array([1, 2, 3]) },
+          { type: "file", mediaType: "video/mp4", filename: "my clip.mp4", data: "VklE" },
+          { type: "file", mediaType: "application/pdf", filename: " ", data: new Uint8Array([65]) },
+          { type: "file", mediaType: "video/mp4", data: new URL("https://x.test/v.mp4") },
+          { type: "file", mediaType: "audio/mpeg", data: new URL("https://x.test/a.mp3") },
+          { type: "file", mediaType: "text/csv", filename: "data.csv", data: "YQ==" },
+          { type: "file", data: "YQ==" },
+        ],
+      },
+    ] as any, "fp");
+    expect(d.blocks).toEqual([
+      { type: "audio", data: "AQID", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///attachments/my%20clip.mp4", mimeType: "video/mp4", blob: "VklE" } },
+      { type: "resource", resource: { uri: "file:///attachments/attachment", mimeType: "application/pdf", blob: "QQ==" } },
+      { type: "text", text: "[file url: https://x.test/v.mp4]" },
+      { type: "text", text: "[audio url: https://x.test/a.mp3]" },
+      { type: "text", text: "[file omitted: data.csv]" },
+      { type: "text", text: "[file omitted: attachment]" },
     ]);
   });
 });
@@ -424,7 +604,7 @@ describe("checkpoint byte budgeting", () => {
     expect(out).toContain('[tool-call:write id=tc2] {"content":"small"}');
   });
 
-  it("drops reasoning from older assistant messages before evicting turns", () => {
+  it("omits reasoning from all assistant messages while preserving text and tool calls under budgeting", () => {
     const msgs: LanguageModelV3Message[] = [
       user("q"),
       {
@@ -432,6 +612,7 @@ describe("checkpoint byte budgeting", () => {
         content: [
           { type: "reasoning", text: `OLD-THINK-${"r".repeat(2_500)}` },
           { type: "text", text: "OLD-ANSWER" },
+          { type: "tool-call", toolCallId: "tc1", toolName: "read", input: { path: "a.ts" } },
         ],
       },
       {
@@ -445,8 +626,9 @@ describe("checkpoint byte budgeting", () => {
     const out = renderCheckpoint(msgs, 1_000);
     expect(bytesOf(out)).toBeLessThanOrEqual(1_000);
     expect(out).not.toContain("OLD-THINK");
+    expect(out).not.toContain("NEW-THINK");
     expect(out).toContain("OLD-ANSWER");
-    expect(out).toContain("NEW-THINK");
+    expect(out).toContain('[tool-call:read id=tc1] {"path":"a.ts"}');
     expect(out).toContain("NEW-ANSWER");
   });
 
@@ -601,5 +783,141 @@ describe("SessionStore", () => {
 
   it("uses default path", () => {
     expect(new SessionStore().filePath.endsWith("sessions.json")).toBe(true);
+  });
+});
+
+describe("canResumeSession", () => {
+  const hist = [user("q1"), asst("a1")];
+
+  it("allows resuming clean, interrupted (matching submittedHashes), and pendingTurn (with deliveredCount) records", () => {
+    const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    const submittedHashes = [...hist, user("q2")].map(hashMessage);
+    expect(canResumeSession(rec(hist), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { interrupted: true, submittedHashes }), next, "fp")).toBe(true);
+    expect(canResumeSession(rec(hist, { pendingTurn: true, deliveredCount: hist.length }), next, "fp")).toBe(true);
+  });
+
+  it("allows resuming pendingTurn with deliveredCount < messageHashes.length even when no newer messages were appended", () => {
+    const prompt: LanguageModelV3Prompt = [sys, ...hist, user("steer")];
+    const r = rec([...hist, user("steer")], { pendingTurn: true, deliveredCount: 2 });
+    expect(canResumeSession(r, prompt, "fp")).toBe(true);
+  });
+
+  it("rejects missing, empty, mismatched fingerprint, diverged prefix, legacy records, edited interrupted turns, or empty delta", () => {
+    const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    const submittedHashes = [...hist, user("q2")].map(hashMessage);
+    expect(canResumeSession(undefined, next, "fp")).toBe(false);
+    expect(canResumeSession(rec([]), next, "fp")).toBe(false);
+    expect(canResumeSession(rec(hist), next, "other-fp")).toBe(false);
+    // Undo / rewind shorter than stored prefix cannot resume the old session.
+    expect(canResumeSession(rec(hist), [sys, user("q1")], "fp")).toBe(false);
+    // Interrupted record without submittedHashes (legacy or killed-on-timeout) cannot safely resume.
+    expect(canResumeSession(rec(hist, { interrupted: true }), next, "fp")).toBe(false);
+    // Interrupted turn edited from q2 -> q2-edited: submittedHashes no longer matches prefix.
+    expect(
+      canResumeSession(rec(hist, { interrupted: true, submittedHashes }), [sys, ...hist, user("q2-edited")], "fp"),
+    ).toBe(false);
+    // Legacy pendingTurn record without deliveredCount may have unsent deferred steering.
+    expect(canResumeSession(rec(hist, { pendingTurn: true }), next, "fp")).toBe(false);
+    // Interrupted or pendingTurn with nothing after start index would produce an empty catch-up block.
+    expect(
+      canResumeSession(rec(hist, { interrupted: true, submittedHashes: hist.map(hashMessage) }), [sys, ...hist], "fp"),
+    ).toBe(false);
+    expect(
+      canResumeSession(rec(hist, { pendingTurn: true, deliveredCount: hist.length }), [sys, ...hist], "fp"),
+    ).toBe(false);
+  });
+});
+
+describe("decideSync recoverPendingTurn", () => {
+  const hist = [user("q1")];
+
+  it("preserves trailing user image attachments while checkpointing historical tool results", () => {
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const prompt: LanguageModelV3Prompt = [
+      sys,
+      ...hist,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "t1", toolName: "read", input: { path: "a" } }] },
+      toolMsg("t1", "read", { type: "text", value: "file A" }),
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "inspect this screenshot" },
+          { type: "file", mediaType: "image/png", data: imgBytes },
+        ],
+      },
+    ];
+    const r = rec(hist, { pendingTurn: true, deliveredCount: hist.length });
+    const d = decideSync(r, prompt, "fp", undefined, { recoverPendingTurn: true });
+    expect(d.kind).toBe("catch-up");
+    expect(d.blocks[0]).toEqual({
+      type: "text",
+      text: expect.stringContaining("file A"),
+    });
+    expect(d.blocks).toContainEqual({ type: "text", text: "inspect this screenshot" });
+    expect(d.blocks).toContainEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: Buffer.from(imgBytes).toString("base64"),
+    });
+  });
+});
+
+describe("trailingUserStartIndex", () => {
+  it("returns the index of trailing non-system user messages or undefined", () => {
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), user("steer 1")])).toBe(2);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b"), user("steer 1"), user("steer 2")])).toBe(2);
+    expect(trailingUserStartIndex([sys, user("a"), asst("b")])).toBeUndefined();
+  });
+});
+
+describe("decideForkDelta", () => {
+  const hist = [user("q1"), asst("a1"), user("q2")];
+
+  it("rejects missing, empty, interrupted, or pendingTurn records", () => {
+    const prompt: LanguageModelV3Prompt = [sys, ...hist, asst("a2"), user("summarize")];
+    expect(decideForkDelta(undefined, prompt)).toBeUndefined();
+    expect(decideForkDelta(rec([]), prompt)).toBeUndefined();
+    expect(decideForkDelta(rec(hist, { interrupted: true }), prompt)).toBeUndefined();
+    expect(decideForkDelta(rec(hist, { pendingTurn: true }), prompt)).toBeUndefined();
+  });
+
+  it("rejects mid-conversation forks and mutated prefixes", () => {
+    // Mid-conversation fork (prompt shorter than stored history)
+    expect(decideForkDelta(rec(hist), [sys, user("q1"), asst("a1"), user("branch")])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, user("q1"), user("branch")])).toBeUndefined();
+    // Mutated earlier message (e.g. compressed/pruned history)
+    expect(
+      decideForkDelta(rec(hist), [sys, user("q1-edited"), asst("a1"), user("q2"), asst("a2"), user("summarize")]),
+    ).toBeUndefined();
+  });
+
+  it("rejects when there is no non-empty delta after the prefix", () => {
+    expect(decideForkDelta(rec(hist), [sys, ...hist])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2")])).toBeUndefined();
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("   ")])).toBeUndefined();
+  });
+
+  it("returns only trailing user blocks when record is an exact prefix", () => {
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("summarize")])).toEqual([
+      { type: "text", text: "summarize" },
+    ]);
+    expect(decideForkDelta(rec(hist), [sys, ...hist, asst("a2"), user("part1"), user("part2")])).toEqual([
+      { type: "text", text: "part1" },
+      { type: "text", text: "part2" },
+    ]);
+  });
+
+  it("packs non-user tail turns as a bounded checkpoint plus trailing user message", () => {
+    const delta = decideForkDelta(
+      rec([user("q1")]),
+      [sys, user("q1"), asst("a1"), user("q2"), asst("a2"), user("summarize")],
+      2_000,
+    );
+    expect(delta).toHaveLength(2);
+    expect(delta![0]).toMatchObject({ type: "text" });
+    expect((delta![0] as { text: string }).text).toContain("q2");
+    expect((delta![0] as { text: string }).text).not.toContain("q1");
+    expect(delta![1]).toEqual({ type: "text", text: "summarize" });
   });
 });

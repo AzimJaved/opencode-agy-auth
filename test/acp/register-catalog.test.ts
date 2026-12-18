@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
-import { groupModels, ModelRegistry, registerCatalog } from "../../src/acp/register-catalog";
+import {
+  applyModelRecord,
+  applyProviderRecord,
+  DEFAULT_CONTEXT_LIMIT,
+  groupModels,
+  ModelRegistry,
+  registerCatalog,
+} from "../../src/acp/register-catalog";
 
 const A = [{ modelId: "m1", name: "Model One" }, { modelId: "m2" }];
 
@@ -98,6 +105,182 @@ describe("ModelRegistry", () => {
     input.push({ modelId: "m3" });
     expect(reg.list()).toHaveLength(2);
   });
+
+  it("setContextLimit ignores 0, negative, NaN, Infinity, non-numbers, and fractional < 1 values", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set(A);
+    reload.mockClear();
+
+    for (const invalid of [
+      0,
+      -1,
+      -100,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0.5,
+      "1000" as unknown as number,
+    ]) {
+      await expect(reg.setContextLimit("m1", invalid)).resolves.toBe(false);
+    }
+    expect(reload).not.toHaveBeenCalled();
+    expect(reg.list()).toEqual(A);
+  });
+
+  it("setContextLimit does not reload on first call with DEFAULT_CONTEXT_LIMIT or repeated identical values", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set(A);
+    reload.mockClear();
+
+    await expect(reg.setContextLimit("m1", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(false);
+    expect(reg.list()[0]?.contextLimit).toBe(DEFAULT_CONTEXT_LIMIT);
+    await expect(reg.setContextLimit("m1", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    // Subsequent set() without contextLimit preserves the recorded default without reloading.
+    await expect(reg.set(A)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("setContextLimit reloads once for a non-default size and persists across subsequent set() calls", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+    await reg.set([{ modelId: "claude-sonnet", name: "Claude" }]);
+    reload.mockClear();
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 }]);
+
+    // Repeated identical value does not reload.
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Subsequent set() without contextLimit preserves the learned limit without reloading.
+    await expect(reg.set([{ modelId: "claude-sonnet", name: "Claude" }])).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 }]);
+
+    // Truncates fractional positive numbers and reloads only if changed.
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000.9)).resolves.toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Changing back to DEFAULT_CONTEXT_LIMIT reloads once.
+    await expect(reg.setContextLimit("claude-sonnet", DEFAULT_CONTEXT_LIMIT)).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(reg.list()).toEqual([{ modelId: "claude-sonnet", name: "Claude", contextLimit: DEFAULT_CONTEXT_LIMIT }]);
+  });
+
+  it("setContextLimit records limit for an unknown model and applies it when set() later introduces it", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(false);
+    await expect(reg.setContextLimit("m-unnamed", 500_000)).resolves.toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+
+    await expect(reg.set([{ modelId: "claude-sonnet", name: "Claude" }, { modelId: "m-unnamed" }])).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([
+      { modelId: "claude-sonnet", name: "Claude", contextLimit: 1_000_000 },
+      { modelId: "m-unnamed", contextLimit: 500_000 },
+    ]);
+    expect("name" in reg.list()[1]!).toBe(false);
+  });
+
+  it("set() seeds contextLimits from valid incoming positive integer limits and reloads on limit changes", async () => {
+    const reload = vi.fn();
+    const reg = new ModelRegistry(reload, vi.fn());
+
+    await expect(
+      reg.set([
+        { modelId: "m1", name: "M1", contextLimit: 1_000_000 },
+        { modelId: "m2", contextLimit: 0 },
+        { modelId: "m3", contextLimit: 1.5 },
+      ]),
+    ).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reg.list()).toEqual([
+      { modelId: "m1", name: "M1", contextLimit: 1_000_000 },
+      { modelId: "m2" },
+      { modelId: "m3" },
+    ]);
+
+    // Updating only contextLimit via set() triggers reload.
+    await expect(
+      reg.set([
+        { modelId: "m1", name: "M1", contextLimit: 2_000_000 },
+        { modelId: "m2" },
+        { modelId: "m3" },
+      ]),
+    ).resolves.toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(reg.list()[0]?.contextLimit).toBe(2_000_000);
+  });
+
+  it("setContextLimit logs reload failure cleanly without throwing", async () => {
+    const log = vi.fn();
+    const reload = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("reload boom"));
+    const reg = new ModelRegistry(reload, log);
+    await reg.set([{ modelId: "claude-sonnet", name: "Claude" }]);
+
+    await expect(reg.setContextLimit("claude-sonnet", 1_000_000)).resolves.toBe(true);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]?.[0]).toBe("warn");
+    expect(log.mock.calls[0]?.[1]).toContain("catalog reload");
+    expect(log.mock.calls[0]?.[1]).toContain("reload boom");
+  });
+});
+
+describe("applyProviderRecord", () => {
+  it("defaults settings.cache.warming to false while preserving existing settings", () => {
+    const empty: any = {};
+    applyProviderRecord(empty, "aisdk:x");
+    expect(empty.settings).toEqual({ cache: { warming: false } });
+
+    const withOther: any = { settings: { timeout: 60_000, cache: { ttl: "5m" } } };
+    applyProviderRecord(withOther, "aisdk:x");
+    expect(withOther.settings).toEqual({ timeout: 60_000, cache: { ttl: "5m", warming: false } });
+  });
+
+  it("preserves an explicit settings.cache.warming override", () => {
+    const enabled: any = { settings: { cache: { warming: true } } };
+    applyProviderRecord(enabled, "aisdk:x");
+    expect(enabled.settings).toEqual({ cache: { warming: true } });
+
+    const custom: any = { settings: { cache: { warming: { interval: "3m" } } } };
+    applyProviderRecord(custom, "aisdk:x");
+    expect(custom.settings).toEqual({ cache: { warming: { interval: "3m" } } });
+  });
+});
+
+describe("applyModelRecord", () => {
+  it("sets capabilities.temperature to false and defaults limit.context to DEFAULT_CONTEXT_LIMIT", () => {
+    const record: any = {};
+    applyModelRecord(record, groupModels([{ modelId: "gemini-4-neon-high", name: "Gemini 4" }])[0]!);
+    expect(DEFAULT_CONTEXT_LIMIT).toBe(1_048_576);
+    expect(record.capabilities).toEqual({
+      tools: true,
+      temperature: false,
+      input: ["text", "image", "audio", "video", "pdf"],
+      output: ["text"],
+    });
+    expect(record.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
+  });
+
+  it("uses model.contextLimit when provided", () => {
+    const record: any = {};
+    applyModelRecord(record, groupModels([{ modelId: "claude-sonnet-4-6", name: "Claude", contextLimit: 1_000_000 }])[0]!);
+    expect(record.capabilities).toEqual({
+      tools: true,
+      temperature: false,
+      input: ["text", "image", "audio", "video", "pdf"],
+      output: ["text"],
+    });
+    expect(record.limit).toEqual({ context: 1_000_000, output: 65_536 });
+  });
 });
 
 describe("registerCatalog", () => {
@@ -105,7 +288,7 @@ describe("registerCatalog", () => {
     let transform: ((draft: any) => void) | undefined;
     const ctx = { catalog: { transform: (fn: (draft: any) => void) => void (transform = fn) } };
     const reg = new ModelRegistry(vi.fn(), vi.fn());
-    registerCatalog(ctx, "aisdk:x", () => reg.list());
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
 
     const run = () => {
       const update = vi.fn();
@@ -119,5 +302,200 @@ describe("registerCatalog", () => {
       [AGY_ACP_PROVIDER_ID, "m1"],
       [AGY_ACP_PROVIDER_ID, "m2"],
     ]);
+  });
+
+  it("awaits and returns disposer handles from catalog or provider/model transforms", async () => {
+    const catalogDispose = vi.fn();
+    const catalogHandles = await registerCatalog(
+      { catalog: { transform: async () => ({ dispose: catalogDispose }) } },
+      "aisdk:x",
+      () => [],
+    );
+    expect(catalogHandles).toHaveLength(1);
+    await catalogHandles[0]!.dispose();
+    expect(catalogDispose).toHaveBeenCalledTimes(1);
+
+    const providerDispose = vi.fn();
+    const modelDispose = vi.fn();
+    const splitHandles = await registerCatalog(
+      {
+        provider: { transform: async () => ({ dispose: providerDispose }) },
+        model: { transform: () => ({ dispose: modelDispose }) },
+      },
+      "aisdk:x",
+      () => [],
+    );
+    expect(splitHandles).toHaveLength(2);
+    for (const handle of splitHandles) await handle.dispose();
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+    expect(modelDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("disposes the provider handle if model.transform fails", async () => {
+    const providerDispose = vi.fn(async () => {});
+    await expect(
+      registerCatalog(
+        {
+          provider: { transform: async () => ({ dispose: providerDispose }) },
+          model: {
+            transform: async () => {
+              throw new Error("model transform failed");
+            },
+          },
+        },
+        "aisdk:x",
+        () => [],
+      ),
+    ).rejects.toThrow("model transform failed");
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+
+    const throwingDispose = vi.fn(async () => {
+      throw new Error("dispose failed");
+    });
+    await expect(
+      registerCatalog(
+        {
+          provider: { transform: async () => ({ dispose: throwingDispose }) },
+          model: {
+            transform: async () => {
+              throw new Error("model transform failed");
+            },
+          },
+        },
+        "aisdk:x",
+        () => [],
+      ),
+    ).rejects.toThrow("model transform failed");
+    expect(throwingDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers provider before models via provider editor.models.update and leaves pre-plugin model transforms untouched", async () => {
+    let providerTransform: ((editor: any) => void) | undefined;
+    let modelTransform: ((editor: any) => void) | undefined;
+    const ctx = {
+      provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) },
+      model: { transform: (fn: (editor: any) => void) => void (modelTransform = fn) },
+    };
+    const reg = new ModelRegistry(vi.fn(), vi.fn());
+    await reg.set([
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    ]);
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
+
+    const order: string[] = [];
+    const providers = new Map<string, any>();
+    const models = new Map<string, any>();
+    const modelsEditor = {
+      tag: "provider-models",
+      update(this: { tag: string }, pid: string, mid: string, fn: (m: any) => void) {
+        expect(this.tag).toBe("provider-models");
+        order.push(`model:${mid}`);
+        const record: any = { id: mid, providerID: pid };
+        fn(record);
+        models.set(`${pid}/${mid}`, record);
+      },
+    };
+    providerTransform?.({
+      update(pid: string, fn: (p: any) => void) {
+        order.push(`provider:${pid}`);
+        const record: any = { id: pid };
+        fn(record);
+        providers.set(pid, record);
+      },
+      models: modelsEditor,
+    });
+
+    expect(order).toEqual([
+      `provider:${AGY_ACP_PROVIDER_ID}`,
+      "model:claude-opus-5-5",
+      "model:gemini-4-neon",
+    ]);
+    expect(providers.get(AGY_ACP_PROVIDER_ID).package).toBe("aisdk:x");
+    const claude = models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`);
+    expect(claude.family).toBe("claude");
+    expect(claude.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
+
+    // Simulate OpenCode's built-in pre model.transform (opencode.provider.claude-context-caps).
+    claude.limit = { ...claude.limit, context: 432_000 };
+
+    const modelUpdate = vi.fn();
+    modelTransform?.({ update: modelUpdate });
+    expect(modelUpdate).not.toHaveBeenCalled();
+    expect(claude.limit.context).toBe(432_000);
+  });
+
+  it("falls back to model.transform when provider editor lacks models.update", async () => {
+    let providerTransform: ((editor: any) => void) | undefined;
+    let modelTransform: ((editor: any) => void) | undefined;
+    const ctx = {
+      provider: { transform: (fn: (editor: any) => void) => void (providerTransform = fn) },
+      model: { transform: (fn: (editor: any) => void) => void (modelTransform = fn) },
+    };
+    const reg = new ModelRegistry(vi.fn(), vi.fn());
+    await reg.set(A);
+    await registerCatalog(ctx, "aisdk:x", () => reg.list());
+
+    const providerUpdate = vi.fn();
+    providerTransform?.({ update: providerUpdate });
+    expect(providerUpdate).toHaveBeenCalledTimes(1);
+
+    const modelUpdate = vi.fn();
+    modelTransform?.({ update: modelUpdate });
+    expect(modelUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+  });
+
+  it("supports provider-only hosts without model.transform", async () => {
+    const providerDispose = vi.fn();
+    let providerTransform: ((editor: any) => void) | undefined;
+    const handles = await registerCatalog(
+      {
+        provider: {
+          transform: async (fn: (editor: any) => void) => {
+            providerTransform = fn;
+            return { dispose: providerDispose };
+          },
+        },
+      },
+      "aisdk:x",
+      () => A,
+    );
+    expect(handles).toHaveLength(1);
+
+    const providerUpdate = vi.fn();
+    const modelUpdate = vi.fn();
+    providerTransform?.({ update: providerUpdate, models: { update: modelUpdate } });
+    expect(providerUpdate).toHaveBeenCalledTimes(1);
+    expect(modelUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+
+    await handles[0]!.dispose();
+    expect(providerDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses provider.models.update inside catalog.transform when available and skips draft.model.update", async () => {
+    let transform: ((draft: any) => void) | undefined;
+    await registerCatalog(
+      { catalog: { transform: (fn: (draft: any) => void) => void (transform = fn) } },
+      "aisdk:x",
+      () => A,
+    );
+
+    const providerModelsUpdate = vi.fn();
+    const draftModelUpdate = vi.fn();
+    transform?.({
+      provider: { update: vi.fn(), models: { update: providerModelsUpdate } },
+      model: { update: draftModelUpdate },
+    });
+    expect(providerModelsUpdate.mock.calls.map((c) => [c[0], c[1]])).toEqual([
+      [AGY_ACP_PROVIDER_ID, "m1"],
+      [AGY_ACP_PROVIDER_ID, "m2"],
+    ]);
+    expect(draftModelUpdate).not.toHaveBeenCalled();
   });
 });

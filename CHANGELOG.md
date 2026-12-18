@@ -1,5 +1,217 @@
 # Changelog
 
+## [1.6.0](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.32...1.6.0) (2026-12-18)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.6.0 ([ad651fb](https://github.com/anthonyhaussman/opencode-agy-auth/commit/ad651fbc01ed3ee48b1b0e139e400017d2bc5b33))
+
+
+### Bug Fixes
+
+* **acp:** register models in provider transform ([f0e58fb](https://github.com/anthonyhaussman/opencode-agy-auth/commit/f0e58fb9d44c3dc4912a84fa2469cadf57766528))
+
+
+### Documentation
+
+* **readme:** document opencode-quota v6.4.0 ([557ce7d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/557ce7d752c17cc62838efc3447f9216e8c76479))
+
+
+### Build System
+
+* **deps:** bump hashgraph-online/ai-plugin-scanner-action ([275e23e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/275e23e33ecffe85f7da9cdaf4812a2b58687f84))
+* **deps:** bump release-please-action to v5.0.3 ([d30eff0](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d30eff0093606248bb90369cf089f1c368c2ebda))
+
+## [1.5.32](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.31...1.5.32) (2026-12-16)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.32 ([033c76b](https://github.com/anthonyhaussman/opencode-agy-auth/commit/033c76bd74e17e69b66f40680d3cb08d39e95758))
+
+
+### Bug Fixes
+
+* **acp:** classify hard quota reached errors ([7614d51](https://github.com/anthonyhaussman/opencode-agy-auth/commit/7614d51456a5968fe143b1c8d91797d55590eb0e))
+* **acp:** use external auth for Google login ([8116c7f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8116c7fce152b86ac1194797c75cfc76c8cf6440)), closes [#271](https://github.com/anthonyhaussman/opencode-agy-auth/issues/271)
+
+## [1.5.31](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.30...1.5.31) (2026-12-15)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.31 ([578197e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/578197ebfbb11a0f590540630aba900123768cfb))
+
+
+### Documentation
+
+* **agents:** drop antigravity-cli[#1684](https://github.com/anthonyhaussman/opencode-agy-auth/issues/1684) re-check ([b05c555](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b05c555d2de728f939c259fd760bcd134995b79e))
+
+## [1.5.30](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.29...1.5.30) (2026-12-13)
+
+
+### Features
+
+* **acp:** consume exact turnUsage step deltas ([eddde12](https://github.com/anthonyhaussman/opencode-agy-auth/commit/eddde12b154a33d7b0f78e6eabcc2bf70a5b030a))
+* **agy:** bump agy CLI to v1.5.30 ([5efb4be](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5efb4be7b739237028ea757a3a14bd4355d8bbca))
+
+
+### Documentation
+
+* **readme:** point quota link to upstream PR ([4297ce8](https://github.com/anthonyhaussman/opencode-agy-auth/commit/4297ce82453bcdb5b7fff4bb9005aaf578592ace))
+
+## [1.5.29](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.28...1.5.29) (2026-12-11)
+
+
+### Features
+
+* **agy:** bump agy CLI to v1.5.29 ([bb96f58](https://github.com/anthonyhaussman/opencode-agy-auth/commit/bb96f58317a7838de836770cfecb6e765385d8cb))
+
+
+### Bug Fixes
+
+* **acp:** harden interrupted and pendingTurn session resume edge cases ([1586255](https://github.com/anthonyhaussman/opencode-agy-auth/commit/15862554a6d3827292bb4e7894db2824c9e4d712))
+* **acp:** hold bridge tool-call parts until parked and drop unparked calls ([b46c981](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b46c98198f52b42523eb6963931a41ca4cead2a5))
+* **acp:** ignore terminal-on-arrival bridge calls and flush parked calls in issue order ([66f418a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/66f418a5b1f93f3c268b36939b9ad3dca0077a73))
+* **acp:** only dispose on own location.shutdown ([8371311](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8371311ce947b4bf72889deff4fa4587c8c599f5)), closes [#260](https://github.com/anthonyhaussman/opencode-agy-auth/issues/260)
+* **acp:** resume interrupted and pendingTurn sessions to preserve prompt cache ([a5ee157](https://github.com/anthonyhaussman/opencode-agy-auth/commit/a5ee157a68679ec0f53de3e9b1433e038e4d1169))
+* **acp:** spread prev record in markInterrupted and cover abort-while-paused live ([50bff71](https://github.com/anthonyhaussman/opencode-agy-auth/commit/50bff710cfa8b5bf8b60d9875a4ec73e16dfed58))
+
+
+### Refactor
+
+* **acp:** address review feedback on abandonById and cleanupOnSettle ([0f10303](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0f10303430cde868d3fcc3168d40909b87ddc8da))
+
+
+### Documentation
+
+* **acp:** record interrupted and pendingTurn resume evidence ([8ec88b9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8ec88b9c19546234795ceaad561722882c667d58))
+* **acp:** record unparked bridge tool call handling ([6ddd781](https://github.com/anthonyhaussman/opencode-agy-auth/commit/6ddd7816bda81c117e90383d1e182bd0181f496b))
+
+
+### Tests
+
+* **acp:** reproduce unparked bridge tool calls poisoning settled turns ([decfebc](https://github.com/anthonyhaussman/opencode-agy-auth/commit/decfebc053af393f328bc19ce854888ca3e33edf))
+* **acp:** wait for permission reply in round trip ([1cf2e2a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/1cf2e2aa46db35249cbb9538615c10ec09ef49d0))
+
+## [1.5.28](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.27...1.5.28) (2026-12-10)
+
+
+### Features
+
+* **acp:** add session/fork and disable warming ([8ab977d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/8ab977d91c529a0c705229eda0f280644057e1bf))
+* **acp:** make bridge tool timeout configurable ([37b19ec](https://github.com/anthonyhaussman/opencode-agy-auth/commit/37b19ec4a132f130bf236d43741147a0b4a9d013)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **acp:** resolve bridge tool timeout from options and env ([d063edf](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d063edf7939282f7319e998a0ff99a3de6666cd8))
+* **agy:** bump agy CLI to v1.5.28 ([e0fd578](https://github.com/anthonyhaussman/opencode-agy-auth/commit/e0fd578fec4b0b66252594f617e85cadf0884148))
+
+
+### Bug Fixes
+
+* **acp:** hint OpenCode read on stale read_file calls ([87686a4](https://github.com/anthonyhaussman/opencode-agy-auth/commit/87686a4115ed237e4a6bcc3805a942c5a7e07e22)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **acp:** reconcile usage and cache accounting ([7754631](https://github.com/anthonyhaussman/opencode-agy-auth/commit/775463100102007d0b9669d8a130421e63dd046f))
+* **acp:** reject agy read_file so OpenCode gates reads ([49b5602](https://github.com/anthonyhaussman/opencode-agy-auth/commit/49b560236588752f3afdf57497991e4039db67c4)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* **agy-plugin:** drop built-in read_file from opencode agent ([9275853](https://github.com/anthonyhaussman/opencode-agy-auth/commit/927585359e2f223d6a421431a993839b329b1872)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+
+
+### Documentation
+
+* **acp:** point read hints at OpenCode read ([cdf910f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/cdf910fad2a5eebf2180f753f45b68de201f4f4c)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+* record read gating spike and agent rules ([a6d9e15](https://github.com/anthonyhaussman/opencode-agy-auth/commit/a6d9e153f8f8a5e2faff0d3b04449671d83d4c5e)), closes [#251](https://github.com/anthonyhaussman/opencode-agy-auth/issues/251)
+
+
+### Build System
+
+* **deps:** bump actions/setup-node from 7.1.0 to 7.2.0 ([0d7127a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0d7127a544244225fbdc132fcee0dd72c90a85db))
+
+## [1.5.27](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.26...1.5.27) (2026-12-09)
+
+
+### Features
+
+* **acp:** send audio, video and PDF attachments ([d64a3c5](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d64a3c5928f5b55f5665615e69d61c9bd9b13757))
+* **agy:** bump agy CLI to v1.5.27 ([bee68ea](https://github.com/anthonyhaussman/opencode-agy-auth/commit/bee68ea4474df26b2477ddcd3bafdf85630b722d))
+
+
+### Documentation
+
+* **readme:** add plugin install and provider connection guide ([d2ea53f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/d2ea53f7105f05236ee74e4e33592d8179d0f303))
+* **readme:** clarify service env and CLI models ([3765b40](https://github.com/anthonyhaussman/opencode-agy-auth/commit/3765b4033cb86f4c5f517008ce003ba7b990b28f))
+
+## [1.5.26](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.18...1.5.26) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* the google-agy provider, the agy_quota and agy_quota_summary tools, the /agyquota and /agyquotasummary commands, and the setupOpenCodeV2 and v2PluginDefinition exports are removed. Use google-agy-acp models; quota moves to opencode-quota.
+
+### Features
+
+* **acp:** add native command login auth ([5da3e40](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5da3e401d8e786c559850124d028285bb747f2e4))
+* **acp:** pass tool-result images to agy through the bridge ([dd386ab](https://github.com/anthonyhaussman/opencode-agy-auth/commit/dd386aba40d8ed0997fdd6b21cceecd9d8f607ee))
+* **acp:** pool warm tool-free side-call agent ([92ffa99](https://github.com/anthonyhaussman/opencode-agy-auth/commit/92ffa990bba65f50830cbc133c438a036d08857e))
+* **acp:** report agy 429 as one rate limit error ([c352e19](https://github.com/anthonyhaussman/opencode-agy-auth/commit/c352e19ea83d8f10eed1ca33054d60b1799497ca))
+* **acp:** report agy context use on tool-call steps ([00d55f3](https://github.com/anthonyhaussman/opencode-agy-auth/commit/00d55f3236abe125b6ada417fdd4781bb2040ccd))
+* **acp:** resume stored agy sessions after restart ([34d745d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/34d745dfdca45a9885fe599508ed9cc891214dcc))
+* **acp:** run title and summary side calls in throwaway sessions ([85357df](https://github.com/anthonyhaussman/opencode-agy-auth/commit/85357df2d4a5aff61607245cc587dca84261cc83))
+* **acp:** skip upfront schema reads in agent ([39ffa90](https://github.com/anthonyhaussman/opencode-agy-auth/commit/39ffa9023494a74de808876bbaa184c4f1508f16))
+* **acp:** subscribe to v2 events and resolve session cwd ([df6a17d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/df6a17da78c66eceae14f5c5d1cd4635e8fa6b52))
+* **acp:** switch models in place via set_model ([c96e5cd](https://github.com/anthonyhaussman/opencode-agy-auth/commit/c96e5cddf8f0eb893a18f5f5a289f7aaaa35c722))
+* **acp:** sync per-model context limits from agy ([06e78d5](https://github.com/anthonyhaussman/opencode-agy-auth/commit/06e78d55e3f9dceabe5dfc21143a62315792f315))
+* **agy:** bump agy CLI to v1.5.22 ([6221c77](https://github.com/anthonyhaussman/opencode-agy-auth/commit/6221c77084067c3d8bb8147ba8b9fbf8a434fa1d))
+* **agy:** bump agy CLI to v1.5.26 ([9a3e3a5](https://github.com/anthonyhaussman/opencode-agy-auth/commit/9a3e3a544f9bf09911744a9d27c4ddefbd2b99ee))
+* remove deprecated google-agy provider ([0ee238a](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0ee238a6299dfa91a89aebf0f30dc44f5184521f))
+
+
+### Bug Fixes
+
+* **acp:** allow agy to read OpenCode tool-output files ([1df6879](https://github.com/anthonyhaussman/opencode-agy-auth/commit/1df6879619ee42e0dd903933cbb05c391125f47c))
+* **acp:** allow agy to read saved OpenCode shell output ([641fe51](https://github.com/anthonyhaussman/opencode-agy-auth/commit/641fe51019dc8cd5e21c41e92ad4e3ec6e58d380))
+* **acp:** avoid duplicating steering on detach ([938a9bc](https://github.com/anthonyhaussman/opencode-agy-auth/commit/938a9bc8a8a5fc26668ed5d7b16f721e1a6d9a73))
+* **acp:** bound control timeouts and classify 429 ([49ab4f8](https://github.com/anthonyhaussman/opencode-agy-auth/commit/49ab4f8abcdcb3775615908761e05a59b5bf3579))
+* **acp:** budget checkpoints under agy prompt cap ([34694f3](https://github.com/anthonyhaussman/opencode-agy-auth/commit/34694f30d2b51585a1ab386f79f81b39d5bf32f3))
+* **acp:** classify rolling 5-hour usage limits ([0359ab2](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0359ab2a85d31f2ca8918b5f368a3fc137795e4a))
+* **acp:** close unresolved agy tool calls at turn end ([c580c47](https://github.com/anthonyhaussman/opencode-agy-auth/commit/c580c473a4da51e350d0433335c0658bda47eb18))
+* **acp:** continue after agy cancels a denied batch ([83215d5](https://github.com/anthonyhaussman/opencode-agy-auth/commit/83215d5a84365776c37b1a2bcc6aa6308d1015c8))
+* **acp:** dispose registrations on setup failure ([7e02be8](https://github.com/anthonyhaussman/opencode-agy-auth/commit/7e02be8a91811bdc82fc98c15510a1103a629665))
+* **acp:** evict wedged side pool and cap schemas ([3a55582](https://github.com/anthonyhaussman/opencode-agy-auth/commit/3a55582b9904ec8ab6839614535affca230bef21))
+* **acp:** fix lifecycle, stream, and edge bugs ([f3d6711](https://github.com/anthonyhaussman/opencode-agy-auth/commit/f3d6711b939acabbc40632f4ba4254a36c33db5a))
+* **acp:** fix v2 cleanup, retry hook, and catalog ([bba54f9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/bba54f988e8f33fcbd96f7204723235b2909aeb0))
+* **acp:** fix Windows agy discovery and init ([0e99f20](https://github.com/anthonyhaussman/opencode-agy-auth/commit/0e99f2053931c95bb8667558dea2328faa22fca0)), closes [#240](https://github.com/anthonyhaussman/opencode-agy-auth/issues/240)
+* **acp:** fix Windows data dir and path checks ([e20b139](https://github.com/anthonyhaussman/opencode-agy-auth/commit/e20b1396932988edf76e8882299232105efd8e45))
+* **acp:** harden plugin state and bridge proxy ([c9e9bce](https://github.com/anthonyhaussman/opencode-agy-auth/commit/c9e9bceb9a6006027a90668c2527bddfbbe58c23))
+* **acp:** harden turn and stream handling ([87223a9](https://github.com/anthonyhaussman/opencode-agy-auth/commit/87223a99b41e65768356a38874f4c6dd00755b14))
+* **acp:** harden turn recovery and event lifecycle ([82fc29e](https://github.com/anthonyhaussman/opencode-agy-auth/commit/82fc29ee59f077dab414ba1a23679d488efd1625))
+* **acp:** keep agy bridge schemas during side calls ([a8aa6c6](https://github.com/anthonyhaussman/opencode-agy-auth/commit/a8aa6c6f66f4f4086b4999e6680f8fae74bb6a1a))
+* **acp:** keep compaction side calls on the summary task ([5d92066](https://github.com/anthonyhaussman/opencode-agy-auth/commit/5d9206613edbe2f02d915781226afe6c35ba1244))
+* **acp:** omit reasoning and steer tool turns ([10e7682](https://github.com/anthonyhaussman/opencode-agy-auth/commit/10e76826d732153fbd891da2bfd5c61f42c1715d))
+* **acp:** report thinking-only agy turns as errors ([fcabf43](https://github.com/anthonyhaussman/opencode-agy-auth/commit/fcabf434ee6d71f822b35b9df72ec878a5010f46))
+* **acp:** restrict win32 PATH lookup to exe/com ([2b45539](https://github.com/anthonyhaussman/opencode-agy-auth/commit/2b45539fd983a3ca7a2e3a877c40a620e58a524c))
+* **acp:** show argument shapes in bridge tool index ([90ad0c7](https://github.com/anthonyhaussman/opencode-agy-auth/commit/90ad0c768eda53a71e04edb8a740ee6e78cb5bbb))
+* **acp:** tell agy side calls to answer without tools ([e7dec0d](https://github.com/anthonyhaussman/opencode-agy-auth/commit/e7dec0d7f595c0b9c6c15be3b88d386259fb98f7))
+
+
+### Refactor
+
+* **acp:** drop thought level variants ([40d78bc](https://github.com/anthonyhaussman/opencode-agy-auth/commit/40d78bca557027b4290c800b5b872606dab9a845))
+
+
+### Documentation
+
+* **agents:** avoid literal 429 trigger string from antigravity-cli[#1684](https://github.com/anthonyhaussman/opencode-agy-auth/issues/1684) ([9c38975](https://github.com/anthonyhaussman/opencode-agy-auth/commit/9c38975ea86ba118f255f026cb5e27a830555c8f))
+* **agents:** note tool signatures and denied reads ([b3233c7](https://github.com/anthonyhaussman/opencode-agy-auth/commit/b3233c7f963092b07e4751f8df1a9ac91ccc30a4))
+* **readme:** drop terms of service warnings ([6331f63](https://github.com/anthonyhaussman/opencode-agy-auth/commit/6331f63de7768d28751c56d1ca29f1f9e072d524))
+
+
+### Tests
+
+* **acp:** isolate side-call tool-output test dir ([87c8f3f](https://github.com/anthonyhaussman/opencode-agy-auth/commit/87c8f3fd4454b75e76b1d07c3723a9b08a41f6d9))
+
+
+### Build System
+
+* **deps:** bump hashgraph-online/ai-plugin-scanner-action ([2870aaa](https://github.com/anthonyhaussman/opencode-agy-auth/commit/2870aaa3469cf620c2f88f74d9173dfa9ee930a6))
+
 ## [1.5.18](https://github.com/anthonyhaussman/opencode-agy-auth/compare/1.5.9...1.5.18) (2026-11-27)
 
 ### Highlights

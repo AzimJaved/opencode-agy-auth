@@ -2,16 +2,32 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { BRIDGE_SERVER_NAME, MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import { AGY_PLUGIN_VERSION } from "./agy-plugin";
+import { MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
+import { toolSignature } from "./tool-signature";
 import type { AcpContentBlock } from "./process";
 
 export interface SessionRecord {
   agySessionId: string;
   fingerprint: string;
+  /** Non-secret `method:identity` tag so side-call forks never cross credentials. */
+  authKey?: string;
   messageHashes: string[];
   interrupted: boolean;
+  /**
+   * When `interrupted` is true, the non-system message hashes already submitted to agy
+   * before interruption. Resuming requires these hashes to match a prefix of the new prompt
+   * so edited/rewound interrupted turns fall back to `session/new` instead of keeping discarded history.
+   */
+  submittedHashes?: string[];
+  pendingTurn?: boolean;
+  /**
+   * When `pendingTurn` is true, the number of leading entries in `messageHashes` already
+   * delivered to agy (equals `messageHashes.length` when no trailing user steering was
+   * deferred in memory). Legacy records without this field are not resumed across restarts.
+   */
+  deliveredCount?: number;
   updatedAt: number;
 }
 
@@ -115,55 +131,83 @@ export function hashMessage(m: LanguageModelV3Message): string {
   return sha256(canonicalJson({ role: m.role, content }));
 }
 
+function sortTools(tools: BridgeToolDef[]): BridgeToolDef[] {
+  return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 export function fingerprintOf(
   system: string,
   tools: BridgeToolDef[],
   auth: { method: string; identity: string },
-  modelId: string,
+  cwd?: string,
 ): string {
-  const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return sha256(
     canonicalJson({
       agentVersion: AGY_PLUGIN_VERSION,
       system,
-      tools: sorted,
+      tools: sortTools(tools),
       authMethod: auth.method,
       authIdentity: auth.identity,
-      modelId,
+      cwd,
     }),
   );
 }
 
 export function renderToolIndex(tools: BridgeToolDef[]): string {
   if (tools.length === 0) return "";
+  const lines = sortTools(tools).map((t) => {
+    const first = (t.description ?? "").split("\n")[0]?.trim() ?? "";
+    const sig = toolSignature(t);
+    return first ? `- ${sig}: ${first}` : `- ${sig}`;
+  });
   return [
-    `OpenCode tools are available through call_mcp_tool with ServerName ${BRIDGE_SERVER_NAME}. Use name as ToolName and supply Arguments matching inputSchema:`,
-    ...tools.map(({ name, description, inputSchema }) => JSON.stringify({ name, description, inputSchema })),
+    "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. " +
+      "Pass the tool arguments in Arguments, following each signature below (? marks optional; [T] is an array of T). " +
+      "Read files with the OpenCode read tool through call_mcp_tool; agy built-in read_file is disabled. " +
+      "Available tools:",
+    ...lines,
   ].join("\n");
 }
 
 type Part = { type: string; [k: string]: any };
 
 function fileNote(p: Part): string {
-  return `[file omitted: ${p.filename ?? p.mediaType}]`;
+  return `[file omitted: ${p.filename ?? p.mediaType ?? "attachment"}]`;
+}
+
+function base64Of(data: unknown): string {
+  return data instanceof Uint8Array ? Buffer.from(data).toString("base64") : String(data);
+}
+
+/** Embedded resources need a URI; agy only uses it as a label when the blob is inline. */
+function attachmentUri(p: Part): string {
+  const name = typeof p.filename === "string" && p.filename.trim() !== "" ? p.filename.trim() : "attachment";
+  return `file:///attachments/${encodeURIComponent(name)}`;
+}
+
+/** agy 1.5.27+ reads audio inline and video or PDF as embedded resources. */
+function fileBlock(p: Part): AcpContentBlock {
+  const mediaType: string = typeof p.mediaType === "string" ? p.mediaType : "";
+  const kind = mediaType.startsWith("image/")
+    ? "image"
+    : mediaType.startsWith("audio/")
+      ? "audio"
+      : mediaType.startsWith("video/") || mediaType === "application/pdf"
+        ? "resource"
+        : undefined;
+  if (!kind) return { type: "text", text: fileNote(p) };
+  if (p.data instanceof URL) return { type: "text", text: `[${kind === "resource" ? "file" : kind} url: ${p.data.toString()}]` };
+  const data = base64Of(p.data);
+  if (kind === "resource") return { type: "resource", resource: { uri: attachmentUri(p), mimeType: mediaType, blob: data } };
+  return { type: kind, data, mimeType: mediaType };
 }
 
 function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   if (m.role !== "user") return [];
   const out: AcpContentBlock[] = [];
   for (const p of m.content as Part[]) {
-    if (p.type === "text") {
-      out.push({ type: "text", text: p.text });
-    } else if (p.type === "file" && typeof p.mediaType === "string" && p.mediaType.startsWith("image/")) {
-      if (p.data instanceof URL) {
-        out.push({ type: "text", text: `[image url: ${p.data.toString()}]` });
-      } else {
-        const data = p.data instanceof Uint8Array ? Buffer.from(p.data).toString("base64") : String(p.data);
-        out.push({ type: "image", data, mimeType: p.mediaType });
-      }
-    } else if (p.type === "file") {
-      out.push({ type: "text", text: fileNote(p) });
-    }
+    if (p.type === "text") out.push({ type: "text", text: p.text });
+    else if (p.type === "file") out.push(fileBlock(p));
   }
   return out;
 }
@@ -210,7 +254,6 @@ const TOOL_CALL_INPUT_CAP = 2_000;
 
 type AssistantPart =
   | { kind: "text"; text: string }
-  | { kind: "reasoning"; text: string }
   | { kind: "tool-call"; prefix: string; input: string };
 
 type CheckpointEntry =
@@ -267,7 +310,6 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
       const parts: AssistantPart[] = [];
       for (const p of m.content as Part[]) {
         if (p.type === "text") parts.push({ kind: "text", text: p.text });
-        else if (p.type === "reasoning") parts.push({ kind: "reasoning", text: p.text });
         else if (p.type === "tool-call") {
           parts.push({
             kind: "tool-call",
@@ -276,7 +318,7 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
           });
         }
       }
-      entries.push({ kind: "assistant", parts });
+      if (parts.length > 0) entries.push({ kind: "assistant", parts });
     } else if (m.role === "tool") {
       for (const p of m.content as Part[]) {
         if (p.type !== "tool-result") continue;
@@ -384,19 +426,11 @@ export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: n
     }
   }
 
-  // Stage 3: drop reasoning from older assistant messages oldest-first.
-  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
-    const e = entries[i]!;
-    if (e.kind !== "assistant" || !e.parts.some((p) => p.kind === "reasoning")) continue;
-    e.parts = e.parts.filter((p) => p.kind !== "reasoning");
-    total = updateEntry(entries, rendered, i, total);
-  }
-
   if (total <= bodyBudget) {
     return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
   }
 
-  // Stage 4: evict oldest entries while preserving a small initial user prompt and newest entries.
+  // Stage 3: evict oldest entries while preserving a small initial user prompt and newest entries.
   const canPinFirst =
     entries.length > 1 && entries[0]!.kind === "user" && byteLen(rendered[0]!) <= Math.floor(bodyBudget / 4);
   const packed =
@@ -406,7 +440,7 @@ export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: n
     return `${CHECKPOINT_OPEN}${packed.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
   }
 
-  // Stage 5: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
+  // Stage 4: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
   const last = rendered[rendered.length - 1] ?? "";
   const fallback = rendered.length > 1 ? `${omissionMarker(rendered.length - 1)}${ENTRY_SEP}${last}` : last;
   return `${CHECKPOINT_OPEN}${truncateHeadTail(fallback, bodyBudget)}${CHECKPOINT_CLOSE}`;
@@ -419,6 +453,13 @@ export type SyncDecision =
       blocks: AcpContentBlock[];
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
     };
+
+export function trailingUserStartIndex(prompt: LanguageModelV3Prompt): number | undefined {
+  const msgs = prompt.filter((m) => m.role !== "system");
+  let i = msgs.length;
+  while (i > 0 && msgs[i - 1]!.role === "user") i--;
+  return i < msgs.length ? i : undefined;
+}
 
 function textBlocksBytes(blocks: AcpContentBlock[]): number {
   let total = 0;
@@ -459,11 +500,34 @@ function toolResultsOf(msgs: LanguageModelV3Message[]) {
   return results;
 }
 
+export function canResumeSession(
+  record: SessionRecord | undefined,
+  prompt: LanguageModelV3Prompt,
+  fingerprint: string,
+): boolean {
+  if (!record || record.fingerprint !== fingerprint || record.messageHashes.length === 0) return false;
+  const msgs = prompt.filter((m) => m.role !== "system");
+  const hashes = record.messageHashes;
+  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+  if (record.interrupted) {
+    const submitted = record.submittedHashes;
+    if (!submitted || submitted.length === 0) return false;
+    if (submitted.length > msgs.length || !submitted.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+    if (msgs.length <= hashes.length) return false;
+  } else if (record.pendingTurn) {
+    if (typeof record.deliveredCount !== "number") return false;
+    const startIdx = Math.min(record.deliveredCount, hashes.length);
+    if (msgs.length <= startIdx) return false;
+  }
+  return true;
+}
+
 export function decideSync(
   record: SessionRecord | undefined,
   prompt: LanguageModelV3Prompt,
   fingerprint: string,
   maxBytes: number = MAX_PROMPT_BYTES,
+  options?: { recoverPendingTurn?: boolean },
 ): SyncDecision {
   const msgs = prompt.filter((m) => m.role !== "system");
   if (!record) return { kind: "fresh", blocks: historyBlocks(msgs, maxBytes) };
@@ -473,6 +537,14 @@ export function decideSync(
     hashes.length <= msgs.length && hashes.every((h, i) => hashMessage(msgs[i]!) === h);
   if (record.fingerprint !== fingerprint || !isPrefix) {
     return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
+  }
+
+  if (options?.recoverPendingTurn && record.pendingTurn) {
+    if (typeof record.deliveredCount !== "number") {
+      return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
+    }
+    const startIdx = Math.min(record.deliveredCount, hashes.length);
+    return { kind: "catch-up", blocks: historyBlocks(msgs.slice(startIdx), maxBytes) };
   }
 
   const afterPrefix = msgs.slice(hashes.length);
@@ -488,8 +560,47 @@ export function decideSync(
   if (tail.length === 1 && tail[0]!.role === "user") {
     return { kind: "continue", blocks: userBlocks(tail[0]!), toolResults: [] };
   }
-  if (tail.every((m) => m.role === "tool")) {
-    return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
+  let toolEnd = 0;
+  while (toolEnd < tail.length && tail[toolEnd]!.role === "tool") toolEnd++;
+  if (toolEnd > 0) {
+    const rest = tail.slice(toolEnd);
+    if (rest.length === 0) {
+      return { kind: "continue", blocks: [], toolResults: toolResultsOf(tail) };
+    }
+    if (rest.every((m) => m.role === "user")) {
+      return {
+        kind: "continue",
+        blocks: rest.flatMap(userBlocks),
+        toolResults: toolResultsOf(tail.slice(0, toolEnd)),
+      };
+    }
   }
   return { kind: "catch-up", blocks: historyBlocks(tail, maxBytes) };
+}
+
+function hasNonEmptyBlock(blocks: AcpContentBlock[]): boolean {
+  return blocks.some((b) => b.type !== "text" || b.text.trim() !== "");
+}
+
+/**
+ * Computes the delta prompt blocks to send after `session/fork` when `record`'s
+ * stored messages are an exact prefix of `prompt` (ignoring system messages).
+ * Returns `undefined` when forking would be unsafe or would leave nothing to send.
+ */
+export function decideForkDelta(
+  record: SessionRecord | undefined,
+  prompt: LanguageModelV3Prompt,
+  maxBytes: number = MAX_PROMPT_BYTES,
+): AcpContentBlock[] | undefined {
+  if (!record || record.interrupted || record.pendingTurn || record.messageHashes.length === 0) return undefined;
+  const msgs = prompt.filter((m) => m.role !== "system");
+  const hashes = record.messageHashes;
+  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return undefined;
+  const afterPrefix = msgs.slice(hashes.length);
+  let start = 0;
+  while (start < afterPrefix.length && afterPrefix[start]!.role === "assistant") start++;
+  const tail = afterPrefix.slice(start);
+  if (tail.length === 0) return undefined;
+  const blocks = tail.every((m) => m.role === "user") ? tail.flatMap(userBlocks) : historyBlocks(tail, maxBytes);
+  return hasNonEmptyBlock(blocks) ? blocks : undefined;
 }

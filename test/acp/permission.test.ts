@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { decidePermission } from "../../src/acp/permission";
 import type { AcpPermissionOption, AcpPermissionRequest } from "../../src/acp/process";
@@ -51,6 +54,24 @@ describe("decidePermission", () => {
   it("falls back to reject_always", () => {
     const r = decidePermission(req({ toolCallId: "t4", name: "write_file" }, [{ optionId: "never", kind: "reject_always" }]));
     expect(r.response).toEqual({ outcome: { outcome: "selected", optionId: "never" } });
+  });
+
+  it("rejects read_file of OpenCode tool-output and shell output files", () => {
+    const data = mkdtempSync(path.join(os.tmpdir(), "agy-perm-"));
+    const toolOut = path.join(data, "opencode", "tool-output", "tool_abc");
+    const shellOut = path.join(data, "opencode", "shell", "189d24e8", "sh_1.out");
+    mkdirSync(path.dirname(toolOut), { recursive: true });
+    mkdirSync(path.dirname(shellOut), { recursive: true });
+    writeFileSync(toolOut, "x");
+    writeFileSync(shellOut, "1\n");
+    try {
+      for (const file of [toolOut, shellOut]) {
+        const r = decidePermission(req({ toolCallId: "r1", name: "read_file", rawInput: { Path: file } }));
+        expect(r).toEqual({ response: { outcome: { outcome: "selected", optionId: "deny" } }, allowed: false });
+      }
+    } finally {
+      rmSync(data, { recursive: true, force: true });
+    }
   });
 
   it("treats a missing tool call and options as a violation", () => {

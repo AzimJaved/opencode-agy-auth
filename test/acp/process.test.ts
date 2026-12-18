@@ -1,15 +1,22 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
 import {
   AgyAcpProcess,
   AgyProcessPool,
   applyAgyAuthEnv,
   buildAgyEnv,
+  fitPromptBlocks,
+  readPackageVersion,
   type AgyProcessOptions,
   type PoolEntry,
 } from "../../src/acp/process";
+
+const pkgVersion = (JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")) as { version: string })
+  .version;
 
 const fixture = path.resolve(__dirname, "../fixtures/fake-acp-agent.mjs");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -58,6 +65,38 @@ afterEach(async () => {
   procs = [];
 });
 
+describe("readPackageVersion", () => {
+  it("reads the package.json version from the current module URL", () => {
+    expect(readPackageVersion()).toBe(pkgVersion);
+  });
+
+  it("skips package.json without a non-empty string version and walks up", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-pkg-"));
+    try {
+      const child = path.join(root, "dist");
+      mkdirSync(child, { recursive: true });
+      writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "9.8.7" }));
+      writeFileSync(path.join(child, "package.json"), JSON.stringify({ type: "module" }));
+      expect(readPackageVersion(pathToFileURL(path.join(child, "index.js")).href)).toBe("9.8.7");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to 0.0.0 when no package.json is reachable", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "agy-nopkg-"));
+    try {
+      const deep = path.join(root, "a", "b", "c", "d", "e");
+      mkdirSync(deep, { recursive: true });
+      expect(readPackageVersion(pathToFileURL(path.join(deep, "mod.js")).href)).toBe("0.0.0");
+      expect(readPackageVersion("file:///mod.js")).toBe("0.0.0");
+      expect(readPackageVersion("not-a-file-url")).toBe("0.0.0");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("buildAgyEnv", () => {
   const o = { bridgeUrl: "http://x", bridgeToken: "t" };
   it("sets bridge vars without mutating base", () => {
@@ -77,6 +116,30 @@ describe("buildAgyEnv", () => {
   });
   it("agent-platform sets ADC", () => {
     expect(buildAgyEnv({}, { ...o, authMethod: "agent-platform" }).AGY_ADC_AUTH).toBe("true");
+  });
+  it("omitted bridge fields strip inherited bridge vars without mutating base", () => {
+    const base = {
+      A: "1",
+      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
+      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
+    };
+    const strippedBoth = buildAgyEnv(base, { authMethod: "oauth-personal" });
+    expect("AGY_ACP_BRIDGE_URL" in strippedBoth).toBe(false);
+    expect("AGY_ACP_BRIDGE_TOKEN" in strippedBoth).toBe(false);
+    expect(strippedBoth.A).toBe("1");
+    expect(base).toEqual({
+      A: "1",
+      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
+      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
+    });
+
+    const urlOnly = buildAgyEnv(base, { bridgeUrl: "http://127.0.0.1:1/mcp", authMethod: "oauth-personal" });
+    expect(urlOnly.AGY_ACP_BRIDGE_URL).toBe("http://127.0.0.1:1/mcp");
+    expect("AGY_ACP_BRIDGE_TOKEN" in urlOnly).toBe(false);
+
+    const tokenOnly = buildAgyEnv(base, { bridgeToken: "fresh-tok", authMethod: "oauth-personal" });
+    expect("AGY_ACP_BRIDGE_URL" in tokenOnly).toBe(false);
+    expect(tokenOnly.AGY_ACP_BRIDGE_TOKEN).toBe("fresh-tok");
   });
 });
 
@@ -98,6 +161,22 @@ describe("applyAgyAuthEnv", () => {
   });
 });
 
+describe("fitPromptBlocks", () => {
+  const image = { type: "image" as const, data: "AQID", mimeType: "image/png" };
+  const text = { type: "text" as const, text: "hi" };
+
+  it("keeps images when the agent reports no prompt capabilities", () => {
+    expect(fitPromptBlocks([text, image], undefined)).toEqual([text, image]);
+  });
+
+  it("drops images only when the agent explicitly disables them", () => {
+    expect(fitPromptBlocks([image], { image: false })).toEqual([
+      { type: "text", text: "[image omitted: image/png not supported by this agy version]" },
+    ]);
+    expect(fitPromptBlocks([image], { audio: true })).toEqual([image]);
+  });
+});
+
 describe("AgyAcpProcess", () => {
   it("spawns_with_agent_args", async () => {
     const t = setup([INIT]);
@@ -113,6 +192,8 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     const init = t.recv("initialize")[0].message.params;
     expect(init.protocolVersion).toBe(1);
+    expect(init.clientInfo).toEqual({ name: "opencode-agy-acp", version: pkgVersion });
+    expect(init.clientInfo.version).not.toBe("0");
     expect(init.clientCapabilities).toBeDefined();
     expect(init.clientCapabilities.fs).toBeUndefined();
     expect(init.clientCapabilities.terminal).toBeUndefined();
@@ -150,6 +231,49 @@ describe("AgyAcpProcess", () => {
     const t = setup([INIT, AUTH], { authMethod: "gemini-api-key" });
     await t.start();
     expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "gemini-api-key" });
+  });
+
+  it("falls back from oauth-business to oauth-personal when agy omits oauth-business", async () => {
+    const initUnified = {
+      expect: "initialize",
+      reply: {
+        protocolVersion: 1,
+        authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
+      },
+    };
+    const t = setup([initUnified, AUTH], { authMethod: "oauth-business" });
+    await t.start();
+    expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
+  });
+
+  it("keeps oauth-business when advertised, omitted, or when oauth-personal is absent", async () => {
+    const initLegacy = {
+      expect: "initialize",
+      reply: {
+        protocolVersion: 1,
+        authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }],
+      },
+    };
+    const legacy = setup([initLegacy, AUTH], { authMethod: "oauth-business" });
+    await legacy.start();
+    expect(legacy.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const absent = setup([INIT, AUTH], { authMethod: "oauth-business" });
+    await absent.start();
+    expect(absent.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const empty = setup([{ expect: "initialize", reply: { protocolVersion: 1, authMethods: [] } }, AUTH], {
+      authMethod: "oauth-business",
+    });
+    await empty.start();
+    expect(empty.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
+
+    const keyOnly = setup(
+      [{ expect: "initialize", reply: { protocolVersion: 1, authMethods: [{ id: "gemini-api-key" }] } }, AUTH],
+      { authMethod: "oauth-business" },
+    );
+    await keyOnly.start();
+    expect(keyOnly.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
   });
 
   it("uses default spawn args when none given", async () => {
@@ -202,7 +326,8 @@ describe("AgyAcpProcess", () => {
       { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
+    const res = await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
+    expect(res).toEqual({ sessionId: "s1", models: [], currentModelId: "claude-sonnet-4-6" });
     const methods = t
       .entries()
       .filter((e) => e.kind === "recv" && e.message.method?.startsWith("session/") && e.message.method !== "session/new")
@@ -263,7 +388,7 @@ describe("AgyAcpProcess", () => {
       mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: "sys" } } },
     });
-    expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m1" });
+    expect(res).toEqual({ sessionId: "old-1", models: [{ modelId: "m1" }], currentModelId: "m2" });
     expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "old-1", modelId: "m2" });
     expect(t.recv("session/set_config_option").map((e) => e.message.params.configId)).toEqual(["mode"]);
   });
@@ -272,6 +397,65 @@ describe("AgyAcpProcess", () => {
     const t = setup([INIT, { expect: "session/resume", error: { code: -32602, message: "unknown session" } }]);
     const p = await t.start();
     await expect(p.resumeSession("gone", { cwd: "/w" })).rejects.toThrow(/unknown session/);
+  });
+
+  it("reports supportsFork from agentCapabilities.sessionCapabilities.fork", async () => {
+    const withoutFork = setup([INIT]);
+    expect((await withoutFork.start()).supportsFork).toBe(false);
+
+    const withFork = setup([
+      {
+        expect: "initialize",
+        reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+      },
+    ]);
+    expect((await withFork.start()).supportsFork).toBe(true);
+  });
+
+  it("forks a stored session into a new sessionId and applies selections to the fork", async () => {
+    const t = setup([
+      {
+        expect: "initialize",
+        reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+      },
+      {
+        expect: "session/fork",
+        reply: {
+          sessionId: "fork-1",
+          models: { currentModelId: "m1", availableModels: [{ modelId: "m1" }] },
+          modes: { currentModeId: "auto" },
+        },
+      },
+      { expect: "session/set_model", reply: {} },
+      { expect: "session/set_config_option", reply: {} },
+    ]);
+    const p = await t.start();
+    const res = await p.forkSession("parent-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" });
+    const sent = t.recv("session/fork")[0].message.params;
+    expect(sent).toEqual({
+      sessionId: "parent-1",
+      cwd: "/w",
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: "sys" } } },
+    });
+    expect(res).toEqual({ sessionId: "fork-1", models: [{ modelId: "m1" }], currentModelId: "m2" });
+    expect(t.recv("session/set_model")[0].message.params).toEqual({ sessionId: "fork-1", modelId: "m2" });
+    expect(t.recv("session/set_config_option")[0].message.params).toEqual({
+      sessionId: "fork-1",
+      configId: "mode",
+      value: "default",
+    });
+  });
+
+  it("rejects when agy cannot fork the session or returns no sessionId", async () => {
+    const t = setup([
+      INIT,
+      { expect: "session/fork", error: { code: -32002, message: "session not found" } },
+      { expect: "session/fork", reply: {} },
+    ]);
+    const p = await t.start();
+    await expect(p.forkSession("gone", { cwd: "/w" })).rejects.toThrow(/session not found/);
+    await expect(p.forkSession("empty", { cwd: "/w" })).rejects.toThrow(/no sessionId/);
   });
 
   it("startup_timeout", async () => {
@@ -302,6 +486,41 @@ describe("AgyAcpProcess", () => {
       sessionId: "s1",
       prompt: [{ type: "text", text: "hi" }],
     });
+  });
+
+  it("sends media blocks the agent advertises in promptCapabilities", async () => {
+    const t = setup([
+      {
+        expect: "initialize",
+        reply: {
+          protocolVersion: 1,
+          agentCapabilities: { promptCapabilities: { image: true, audio: true, embeddedContext: true } },
+        },
+      },
+      { expect: "session/prompt", reply: { stopReason: "end_turn" } },
+    ]);
+    const p = await t.start();
+    const blocks = [
+      { type: "audio" as const, data: "AQID", mimeType: "audio/wav" },
+      { type: "resource" as const, resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+    ];
+    await p.prompt("s1", blocks);
+    expect(t.recv("session/prompt")[0].message.params.prompt).toEqual(blocks);
+  });
+
+  it("replaces unadvertised media blocks with text notes", async () => {
+    const t = setup([INIT, { expect: "session/prompt", reply: { stopReason: "end_turn" } }]);
+    const p = await t.start();
+    await p.prompt("s1", [
+      { type: "image", data: "AQID", mimeType: "image/png" },
+      { type: "audio", data: "AQID", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+    ]);
+    expect(t.recv("session/prompt")[0].message.params.prompt).toEqual([
+      { type: "image", data: "AQID", mimeType: "image/png" },
+      { type: "text", text: "[audio omitted: audio/wav not supported by this agy version]" },
+      { type: "text", text: "[file omitted: application/pdf not supported by this agy version]" },
+    ]);
   });
 
   it("exit_rejects_inflight", async () => {
@@ -353,6 +572,124 @@ describe("AgyAcpProcess", () => {
     await sleep(20);
     expect(t.recv("session/cancel")[0].message.params).toEqual({ sessionId: "s1" });
     expect(t.recv("session/close")).toHaveLength(2);
+  });
+
+  it("exports default RPC control and session close timeout constants", () => {
+    expect(RPC_CONTROL_TIMEOUT_MS).toBe(30_000);
+    expect(SESSION_CLOSE_TIMEOUT_MS).toBe(5_000);
+  });
+
+  it("times out session/new after controlTimeoutMs", async () => {
+    const t = setup([INIT, { expect: "session/new" }], { controlTimeoutMs: 50 });
+    const p = await t.start();
+    expect(p.connectionClosed).toBe(false);
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/new timed out after 50ms/);
+    expect(p.connectionClosed).toBe(false);
+    await p.dispose();
+    expect(p.connectionClosed).toBe(true);
+  });
+
+  it("times out session/resume after controlTimeoutMs", async () => {
+    const t = setup([INIT, { expect: "session/resume" }], { controlTimeoutMs: 50 });
+    const p = await t.start();
+    const result = await Promise.race([
+      p.resumeSession("s1", { cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/resume timed out after 50ms/);
+  });
+
+  it("times out session/set_model after controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/new", reply: { sessionId: "s1", models: { currentModelId: "m1", availableModels: [] } } },
+        { expect: "session/set_model" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w", modelId: "m2" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_model timed out after 50ms/);
+  });
+
+  it("setModel sends session/set_model and enforces controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/set_model", reply: {} },
+        { expect: "session/set_model" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    await p.setModel("s1", "claude-sonnet-4-6");
+    expect(t.recv("session/set_model")[0].message.params).toEqual({
+      sessionId: "s1",
+      modelId: "claude-sonnet-4-6",
+    });
+    const result = await Promise.race([
+      p.setModel("s1", "m2").then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_model timed out after 50ms/);
+  });
+
+  it("times out session/set_config_option after controlTimeoutMs", async () => {
+    const t = setup(
+      [
+        INIT,
+        { expect: "session/new", reply: { sessionId: "s1", modes: { currentModeId: "auto" } } },
+        { expect: "session/set_config_option" },
+      ],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const result = await Promise.race([
+      p.newSession({ cwd: "/w" }).then(
+        () => "resolved",
+        (err: Error) => err.message,
+      ),
+      sleep(300).then(() => "hung"),
+    ]);
+    expect(result).toMatch(/session\/set_config_option timed out after 50ms/);
+  });
+
+  it("does not apply controlTimeoutMs to session/prompt", async () => {
+    const t = setup(
+      [INIT, { expect: "session/prompt", delayMs: 150, reply: { stopReason: "end_turn" } }],
+      { controlTimeoutMs: 50 },
+    );
+    const p = await t.start();
+    const res = await p.prompt("s1", [{ type: "text", text: "hi" }]);
+    expect(res).toEqual({ stopReason: "end_turn", usage: undefined });
+  });
+
+  it("resolves closeSession cleanly after closeTimeoutMs when agent never replies", async () => {
+    const t = setup([INIT, { expect: "session/close" }], { closeTimeoutMs: 50 });
+    const p = await t.start();
+    const result = await Promise.race([p.closeSession("s1").then(() => "closed"), sleep(300).then(() => "hung")]);
+    expect(result).toBe("closed");
+    expect(t.recv("session/close")).toHaveLength(1);
   });
 
   const permStep = [

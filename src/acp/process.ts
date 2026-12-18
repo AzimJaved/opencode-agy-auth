@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import {
   AGY_ADC_ENV,
   AGY_API_KEY_ENV,
@@ -9,6 +12,8 @@ import {
   BRIDGE_URL_ENV,
   IDLE_TIMEOUT_MS,
   MODE_CONFIG_ID,
+  RPC_CONTROL_TIMEOUT_MS,
+  SESSION_CLOSE_TIMEOUT_MS,
   STARTUP_TIMEOUT_MS,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
@@ -18,7 +23,33 @@ export type AgyAuthMethod = "oauth-personal" | "oauth-business" | "gemini-api-ke
 
 export type AcpContentBlock =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
+
+/** ACP `agentCapabilities.promptCapabilities`; absent flags mean unsupported. */
+export interface AcpPromptCapabilities {
+  image?: boolean;
+  audio?: boolean;
+  embeddedContext?: boolean;
+}
+
+function mediaNote(kind: string, mimeType: string): AcpContentBlock {
+  return { type: "text", text: `[${kind} omitted: ${mimeType} not supported by this agy version]` };
+}
+
+/**
+ * Replaces media blocks the agent did not advertise with short text notes. Images
+ * stay as before when the agent reports no prompt capabilities (agy older than 1.5.27).
+ */
+export function fitPromptBlocks(blocks: AcpContentBlock[], caps: AcpPromptCapabilities | undefined): AcpContentBlock[] {
+  return blocks.map((b) => {
+    if (b.type === "image" && caps && caps.image === false) return mediaNote("image", b.mimeType);
+    if (b.type === "audio" && caps?.audio !== true) return mediaNote("audio", b.mimeType);
+    if (b.type === "resource" && caps?.embeddedContext !== true) return mediaNote("file", b.resource.mimeType);
+    return b;
+  });
+}
 
 export interface AcpToolCall {
   toolCallId: string;
@@ -36,7 +67,12 @@ export type AcpSessionUpdate =
   | { sessionUpdate: "agent_thought_chunk"; content: { type: string; text?: string } }
   | ({ sessionUpdate: "tool_call" } & AcpToolCall)
   | ({ sessionUpdate: "tool_call_update" } & AcpToolCall)
-  | { sessionUpdate: "usage_update"; used: number; size: number }
+  | {
+      sessionUpdate: "usage_update";
+      used: number;
+      size: number;
+      _meta?: { antigravity?: { turnUsage?: AcpUsage } };
+    }
   | { sessionUpdate: "session_info_update"; title?: string }
   | { sessionUpdate: "available_commands_update"; availableCommands?: unknown[] }
   | { sessionUpdate: "current_mode_update"; currentModeId?: string }
@@ -45,11 +81,22 @@ export type AcpSessionUpdate =
 export interface AcpModelInfo {
   modelId: string;
   name?: string;
+  contextLimit?: number;
 }
 
 export interface AcpInitializeResult {
   protocolVersion?: number;
-  agentCapabilities?: { loadSession?: boolean; [key: string]: unknown };
+  agentCapabilities?: {
+    loadSession?: boolean;
+    promptCapabilities?: AcpPromptCapabilities;
+    sessionCapabilities?: {
+      fork?: Record<string, unknown>;
+      resume?: Record<string, unknown>;
+      close?: Record<string, unknown>;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   authMethods?: Array<{ id: string; name?: string }>;
   [key: string]: unknown;
 }
@@ -61,6 +108,8 @@ export interface AgyProcessOptions {
   env: NodeJS.ProcessEnv;
   startupTimeoutMs?: number;
   idleTimeoutMs?: number;
+  controlTimeoutMs?: number;
+  closeTimeoutMs?: number;
   authMethod?: AgyAuthMethod;
 }
 
@@ -123,6 +172,28 @@ function sessionParams(p: NewSessionParams): Record<string, unknown> {
 const STDERR_TAIL_BYTES = 4096;
 const KILL_GRACE_MS = 2000;
 
+export function readPackageVersion(fromUrl: string = import.meta.url): string {
+  try {
+    let dir = path.dirname(fileURLToPath(fromUrl));
+    for (let i = 0; i <= 4; i++) {
+      try {
+        const parsed = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")) as { version?: unknown };
+        if (typeof parsed?.version === "string" && parsed.version.trim()) return parsed.version.trim();
+      } catch {
+        // Walk up to the parent directory.
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Invalid module URL; fall back to default version.
+  }
+  return "0.0.0";
+}
+
+const CLIENT_VERSION = readPackageVersion();
+
 /** Returns a copy of `base` carrying the credential agy should use for `authMethod`. */
 export function applyAgyAuthEnv(
   base: NodeJS.ProcessEnv,
@@ -140,12 +211,32 @@ export function applyAgyAuthEnv(
 
 export function buildAgyEnv(
   base: NodeJS.ProcessEnv,
-  o: { bridgeUrl: string; bridgeToken: string; authMethod: AgyAuthMethod; apiKey?: string },
+  o: { bridgeUrl?: string; bridgeToken?: string; authMethod: AgyAuthMethod; apiKey?: string },
 ): NodeJS.ProcessEnv {
   const env = applyAgyAuthEnv(base, o);
-  env[BRIDGE_URL_ENV] = o.bridgeUrl;
-  env[BRIDGE_TOKEN_ENV] = o.bridgeToken;
+  if (o.bridgeUrl !== undefined) env[BRIDGE_URL_ENV] = o.bridgeUrl;
+  else delete env[BRIDGE_URL_ENV];
+  if (o.bridgeToken !== undefined) env[BRIDGE_TOKEN_ENV] = o.bridgeToken;
+  else delete env[BRIDGE_TOKEN_ENV];
   return env;
+}
+
+/**
+ * Maps legacy `oauth-business` to `oauth-personal` when agy's `initialize`
+ * advertises unified Google login (`oauth-personal` without `oauth-business`,
+ * agy >= 1.5.29). Leaves all other requests untouched.
+ */
+function resolveAuthMethod(
+  requested: AgyAuthMethod | undefined,
+  advertised: AcpInitializeResult["authMethods"],
+): AgyAuthMethod | undefined {
+  if (!requested) return undefined;
+  if (requested === "oauth-business" && Array.isArray(advertised) && advertised.length > 0) {
+    if (!advertised.some((m) => m.id === "oauth-business") && advertised.some((m) => m.id === "oauth-personal")) {
+      return "oauth-personal";
+    }
+  }
+  return requested;
 }
 
 export class AgyAcpProcess {
@@ -163,6 +254,8 @@ export class AgyAcpProcess {
     private readonly child: ChildProcess,
     private readonly conn: JsonRpcConnection,
     private readonly idleTimeoutMs: number,
+    private readonly controlTimeoutMs: number,
+    private readonly closeTimeoutMs: number,
     exited: Promise<AgyExit>,
   ) {
     this.exited = exited;
@@ -199,6 +292,7 @@ export class AgyAcpProcess {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
 
     // Opt-in diagnostics (AGY_ACP_DEBUG=1). Never logs the environment; known secrets are redacted.
@@ -243,7 +337,14 @@ export class AgyAcpProcess {
       });
     });
 
-    const proc = new AgyAcpProcess(child, conn, opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS, exited);
+    const proc = new AgyAcpProcess(
+      child,
+      conn,
+      opts.idleTimeoutMs ?? IDLE_TIMEOUT_MS,
+      opts.controlTimeoutMs ?? RPC_CONTROL_TIMEOUT_MS,
+      opts.closeTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS,
+      exited,
+    );
 
     const startupMs = opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
     let startupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -258,9 +359,10 @@ export class AgyAcpProcess {
         proc.initializeResult = await conn.request<AcpInitializeResult>("initialize", {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "opencode-agy-acp", version: "0" },
+          clientInfo: { name: "opencode-agy-acp", version: CLIENT_VERSION },
         });
-        if (opts.authMethod) await conn.request("authenticate", { methodId: opts.authMethod });
+        const methodId = resolveAuthMethod(opts.authMethod, proc.initializeResult.authMethods);
+        if (methodId) await conn.request("authenticate", { methodId });
       })();
       handshake.catch(() => {});
       await Promise.race([handshake, timeout]);
@@ -271,6 +373,14 @@ export class AgyAcpProcess {
       if (startupTimer) clearTimeout(startupTimer);
     }
     return proc;
+  }
+
+  get connectionClosed(): boolean {
+    return this.conn.isClosed;
+  }
+
+  get supportsFork(): boolean {
+    return this.initializeResult.agentCapabilities?.sessionCapabilities?.fork != null;
   }
 
   touch(): void {
@@ -286,17 +396,17 @@ export class AgyAcpProcess {
     this.idleTimer.unref?.();
   }
 
-  private async rpc<T>(method: string, params: unknown): Promise<T> {
+  private async rpc<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
     this.touch();
     try {
-      return await this.conn.request<T>(method, params);
+      return await this.conn.request<T>(method, params, timeoutMs !== undefined ? { timeoutMs } : {});
     } finally {
       this.touch();
     }
   }
 
   async newSession(p: NewSessionParams): Promise<NewSessionResult> {
-    const res = await this.rpc<any>("session/new", sessionParams(p));
+    const res = await this.rpc<any>("session/new", sessionParams(p), this.controlTimeoutMs);
     return this.applySelections(res.sessionId, res, p);
   }
 
@@ -305,35 +415,61 @@ export class AgyAcpProcess {
    * prompt cache). Rejects when agy no longer knows the session.
    */
   async resumeSession(sessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
-    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) });
+    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) }, this.controlTimeoutMs);
     return this.applySelections(sessionId, res ?? {}, p);
+  }
+
+  /**
+   * Forks a persisted agy session into a new session UUID that starts with a copy of its
+   * structured history. Rejects when agy does not know the source session or returns no id.
+   */
+  async forkSession(sourceSessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
+    const res = await this.rpc<any>(
+      "session/fork",
+      { sessionId: sourceSessionId, ...sessionParams(p) },
+      this.controlTimeoutMs,
+    );
+    if (typeof res?.sessionId !== "string" || res.sessionId.length === 0) {
+      throw new Error("agy session/fork returned no sessionId");
+    }
+    return this.applySelections(res.sessionId, res, p);
+  }
+
+  async setModel(sessionId: string, modelId: string): Promise<void> {
+    await this.rpc("session/set_model", { sessionId, modelId }, this.controlTimeoutMs);
   }
 
   private async applySelections(sessionId: string, res: any, p: NewSessionParams): Promise<NewSessionResult> {
     const models: AcpModelInfo[] = res.models?.availableModels ?? [];
-    const currentModelId: string | undefined = res.models?.currentModelId;
+    let activeModelId: string | undefined = res.models?.currentModelId;
 
-    if (p.modelId && p.modelId !== currentModelId) {
-      await this.rpc("session/set_model", { sessionId, modelId: p.modelId });
+    if (p.modelId && p.modelId !== activeModelId) {
+      await this.setModel(sessionId, p.modelId);
+      activeModelId = p.modelId;
     }
     const configMode = Array.isArray(res.configOptions)
       ? res.configOptions.find((o: any) => o?.id === MODE_CONFIG_ID)?.currentValue
       : undefined;
     const currentMode: string | undefined = res.modes?.currentModeId ?? configMode;
     if (currentMode !== undefined && currentMode !== "default") {
-      await this.rpc("session/set_config_option", {
-        sessionId,
-        configId: MODE_CONFIG_ID,
-        value: "default",
-      });
+      await this.rpc(
+        "session/set_config_option",
+        {
+          sessionId,
+          configId: MODE_CONFIG_ID,
+          value: "default",
+        },
+        this.controlTimeoutMs,
+      );
     }
-    return { sessionId, models, currentModelId };
+    return { sessionId, models, currentModelId: activeModelId };
   }
 
   async prompt(sessionId: string, blocks: AcpContentBlock[]): Promise<PromptResult> {
     this.inflightPrompts++;
     try {
-      const res = await this.rpc<any>("session/prompt", { sessionId, prompt: blocks });
+      const prompt = fitPromptBlocks(blocks, this.initializeResult.agentCapabilities?.promptCapabilities);
+      const res = await this.rpc<any>("session/prompt", { sessionId, prompt });
       return { stopReason: res.stopReason, usage: res.usage };
     } finally {
       this.inflightPrompts--;
@@ -348,7 +484,7 @@ export class AgyAcpProcess {
   async closeSession(sessionId: string): Promise<void> {
     this.updateHandlers.delete(sessionId);
     try {
-      await this.rpc("session/close", { sessionId });
+      await this.rpc("session/close", { sessionId }, this.closeTimeoutMs);
     } catch {
       // Best effort: the session may already be gone.
     }

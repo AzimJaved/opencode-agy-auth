@@ -8,14 +8,33 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, EFFORT_HEADER, KIND_HEADER, SESSION_HEADER } from "./constants";
+import {
+  AGY_ACP_PROVIDER_ID,
+  CANCEL_SETTLE_TIMEOUT_MS,
+  EFFORT_HEADER,
+  FORK_HEADER,
+  KIND_HEADER,
+  SESSION_HEADER,
+  SIDE_POOL_KEY,
+} from "./constants";
 import { AgyAcpError, toAgyError } from "./errors";
-import { LiveSession, type AgyAcpDeps, type LiveTurn } from "./live-session";
+import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import type { AcpContentBlock, PromptResult } from "./process";
 import type { CatalogModel } from "./register-catalog";
+import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
-import { decideSync, fingerprintOf, hashMessage, renderToolIndex, type SyncDecision } from "./session-sync";
+import {
+  canResumeSession,
+  decideForkDelta,
+  decideSync,
+  fingerprintOf,
+  hashMessage,
+  renderToolIndex,
+  trailingUserStartIndex,
+  type SessionRecord,
+  type SyncDecision,
+} from "./session-sync";
 import { mapStopReason, mapUsage } from "./stream-map";
 
 export type { AgyAcpDeps } from "./live-session";
@@ -28,6 +47,12 @@ type StepOutcome =
   | { kind: "violation"; toolName: string }
   | { kind: "aborted" }
   | { kind: "detached" };
+
+type DriveResult =
+  | { kind: "settled"; result: PromptResult }
+  | { kind: "tool-calls" }
+  | { kind: "detached" }
+  | { kind: "ended" };
 
 /** `"empty"`: agy ended the turn with thinking only and the caller asked to retry. */
 type StepResult = "empty" | undefined;
@@ -96,9 +121,15 @@ export const EMPTY_REPLY_TEXT =
 interface CallContext {
   modelId: string;
   key: string | undefined;
+  sourceSessionId: string | undefined;
+  forkSourceKey: string | undefined;
   kind: string | undefined;
   system: string;
   tools: BridgeToolDef[];
+}
+
+function authKeyOf(auth: AgyAuth): string {
+  return `${auth.method}:${auth.identity}`;
 }
 
 function headerValue(headers: Record<string, string | undefined> | undefined, name: string): string | undefined {
@@ -124,11 +155,16 @@ function prepareCall(o: LanguageModelV3CallOptions, modelId: string): { warnings
     .filter((m) => m.role === "system")
     .map((m) => m.content as string)
     .join("\n\n");
-  // Side calls (title, summary, compaction...) run in a throwaway agy session so
+  // Side calls (title, summary, compaction, generate...) run in a throwaway agy session so
   // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
-  const key = kind && kind !== "primary" ? undefined : headerValue(o.headers, SESSION_HEADER);
-  return { warnings, ctx: { key, kind, system, tools, modelId } };
+  const sessionId = headerValue(o.headers, SESSION_HEADER);
+  const isSide = Boolean(kind && kind !== "primary");
+  const key = isSide ? undefined : sessionId;
+  const sourceSessionId = isSide ? sessionId : undefined;
+  const rawForkSource = !isSide ? headerValue(o.headers, FORK_HEADER) : undefined;
+  const forkSourceKey = rawForkSource && rawForkSource !== key ? rawForkSource : undefined;
+  return { warnings, ctx: { key, sourceSessionId, forkSourceKey, kind, system, tools, modelId } };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -143,6 +179,21 @@ function lateBlocks(late: Array<{ callId: string; outcome: ToolOutcome }>): AcpC
     },
     ...(outcome.images ?? []).map((i): AcpContentBlock => ({ type: "image", data: i.data, mimeType: i.mimeType })),
   ]);
+}
+
+/**
+ * Follow-up prompt for a turn agy ended right after built-in calls failed
+ * (agy stops the turn once a call of a parallel batch is denied).
+ */
+function failedCallsNudge(turn: LiveTurn, result: PromptResult): AcpContentBlock | undefined {
+  const failed = turn.mapper.failedCalls;
+  if (result.stopReason !== "end_turn" || failed.length === 0) return undefined;
+  return {
+    type: "text",
+    text:
+      `agy ended your turn after these built-in calls failed: ${[...new Set(failed)].join(", ")}. ` +
+      "Continue the task. To read a file, use the OpenCode read tool through call_mcp_tool.",
+  };
 }
 
 export class AgyAcpLanguageModel implements LanguageModelV3 {
@@ -222,13 +273,41 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return { content, finishReason, usage, warnings };
   }
 
-  private sessionParams(ctx: CallContext, tools: BridgeToolDef[]) {
+  private sessionParams(ctx: CallContext, tools: BridgeToolDef[], cwd: string = this.deps.cwd) {
     const append = [ctx.system, renderToolIndex(tools)].filter(Boolean).join("\n\n");
     return {
-      cwd: this.deps.cwd,
+      cwd,
       ...(append ? { systemPromptAppend: append } : {}),
       modelId: ctx.modelId,
     };
+  }
+
+  private async resolveSessionCwd(sessionID: string): Promise<string> {
+    const { resolveCwd, cwd, log } = this.deps;
+    if (!resolveCwd) return cwd;
+    try {
+      const resolved = await resolveCwd(sessionID);
+      return resolved || cwd;
+    } catch (error) {
+      log("warn", `agy-acp: could not resolve session cwd: ${error instanceof Error ? error.message : String(error)}`);
+      return cwd;
+    }
+  }
+
+  private async ensureModelBounded(
+    live: LiveSession,
+    modelId: string,
+    abortSignal: AbortSignal | undefined,
+    out: Out,
+  ): Promise<boolean> {
+    const switching = live.ensureModel(modelId);
+    const waited = await waitBounded(switching, abortSignal);
+    if (waited.kind !== "done") {
+      void switching.catch(() => {});
+      out.error(abortSignal!.reason);
+      return false;
+    }
+    return true;
   }
 
   private async run(o: LanguageModelV3CallOptions, warnings: SharedV3Warning[], ctx: CallContext, out: Out) {
@@ -237,7 +316,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (o.abortSignal?.aborted) {
         out.error(o.abortSignal.reason);
       } else if (ctx.key === undefined) {
-        await this.runThrowaway(o, ctx, out);
+        await this.runSideCall(o, ctx, out);
       } else {
         await this.runSession(o, ctx, ctx.key, out);
       }
@@ -263,27 +342,48 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
     const { deps } = this;
     const auth = await deps.auth();
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, ctx.modelId);
-    if (ctx.tools.length > 0) this.deps.lastTools = ctx.tools;
+    const cwd = await this.resolveSessionCwd(key);
+    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
-      let decision = decideSync(record, o.prompt, fingerprint);
-      // Resume only a cleanly finished agy session: an interrupted turn may have left partial state.
-      const resumeId =
-        record && !record.interrupted && decision.kind !== "changed" ? record.agySessionId : undefined;
+      // Resume the stored agy session when config and history prefix match (including after an
+      // interrupted or mid-tool-call turn so prompt cache survives process restarts).
+      const resumeId = canResumeSession(record, o.prompt, fingerprint) ? record!.agySessionId : undefined;
+      // On the first turn of an OpenCode forked session, fork the parent's clean agy session
+      // only when its stored messages are an exact prefix of this prompt (tip fork).
+      let forkParent: SessionRecord | undefined;
+      if (!record && ctx.forkSourceKey && !deps.pool.get(ctx.forkSourceKey)?.turn) {
+        const candidate = await deps.store.get(ctx.forkSourceKey);
+        if (
+          candidate &&
+          candidate.fingerprint === fingerprint &&
+          decideForkDelta(candidate, o.prompt) !== undefined
+        ) {
+          forkParent = candidate;
+        }
+      }
       const acquired = await waitBounded(
-        deps.pool.acquire(key, fingerprint, () => {
+        deps.pool.acquire(key, fingerprint, async () => {
           created = true;
-          return LiveSession.create(deps, {
+          const s = await LiveSession.create(deps, {
             key,
             fingerprint,
             tools: ctx.tools,
-            session: this.sessionParams(ctx, ctx.tools),
+            session: this.sessionParams(ctx, ctx.tools, cwd),
             auth,
-            ...(resumeId ? { resumeId } : {}),
+            ...(resumeId ? { resumeId } : forkParent ? { forkFromId: forkParent.agySessionId } : {}),
           });
+          if (s.resumed && record) {
+            s.record = record;
+            if (record.pendingTurn) s.needsPendingTurnRecovery = true;
+          } else if (s.forked && forkParent) {
+            s.record = { ...forkParent, agySessionId: s.agySessionId! };
+          } else if (!s.resumed && !s.forked && record?.fingerprint === fingerprint) {
+            s.needsFreshSync = true;
+          }
+          return s;
         }),
         o.abortSignal,
       );
@@ -292,14 +392,25 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         return;
       }
       const live = acquired.value;
-      // A new process holds no history unless it resumed the stored agy session: replay everything
+      const forkedParent = created && live.forked ? forkParent : undefined;
+      // A new process holds no history unless it resumed or forked an agy session: replay everything
       // (unless the config changed, which decideSync reports).
-      if (created && !live.resumed && (decision.kind === "continue" || decision.kind === "catch-up")) {
-        decision = decideSync(undefined, o.prompt, fingerprint);
-      }
+      // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
+      // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
+      const syncRecord = forkedParent ? forkedParent : live.needsFreshSync ? undefined : record;
+      const decision = decideSync(syncRecord, o.prompt, fingerprint, undefined, {
+        recoverPendingTurn: live.needsPendingTurnRecovery,
+      });
+      if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
 
       const previous = live.turn;
-      if (previous && (decision.kind !== "continue" || decision.blocks.length > 0)) {
+      const hasPendingTools =
+        decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
+      if (
+        previous &&
+        (decision.kind !== "continue" ||
+          (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
+      ) {
         previous.detachAbort?.();
         live.cancelTurn();
         const settled = await waitBounded(previous.done, o.abortSignal, deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
@@ -319,45 +430,154 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         await previous.interruptWrite;
         live.turn = undefined;
       }
-      if (!created && (decision.kind === "fresh" || decision.kind === "changed")) await live.openSession();
+      if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
+        live.config.session.modelId = ctx.modelId;
+        await live.openSession();
+      }
+      if (!live.turn && !(await this.ensureModelBounded(live, ctx.modelId, o.abortSignal, out))) return;
       if (decision.kind === "continue") this.resolveToolResults(live, decision);
-      await this.step(o, live, decision.blocks, out);
+      await this.step(o, live, ctx.modelId, decision.blocks, out);
       return;
     }
   }
 
-  private async runThrowaway(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
-    const auth = await this.deps.auth();
-    // Advertise a full tool list: agy rewrites one shared schema cache per bridge on
-    // every tools/list, so an empty list here would wipe the main session's schemas.
-    const tools = ctx.tools.length > 0 ? ctx.tools : (this.deps.lastTools ?? []);
+  private async runSideCall(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+    const release = await lockSession(this.deps.pool, SIDE_POOL_KEY, o.abortSignal);
+    if (!release) {
+      out.error(o.abortSignal!.reason);
+      return;
+    }
+    try {
+      await this.runSideCallLocked(o, ctx, out);
+    } finally {
+      release();
+    }
+  }
+
+  private async runSideCallLocked(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+    const { deps } = this;
+    const auth = await deps.auth();
+    if (o.abortSignal?.aborted) {
+      out.error(o.abortSignal.reason);
+      return;
+    }
+    const sideFingerprint = fingerprintOf("", [], auth, deps.cwd);
     const sideCallSystem = [
       ctx.kind === "compaction" ? COMPACTION_SYSTEM_TEXT : ctx.system,
       SIDE_CALL_SYSTEM_TEXT,
     ]
       .filter(Boolean)
       .join("\n\n");
-    const blocks = decideSync(undefined, o.prompt, "").blocks;
+    const sideCwd = ctx.sourceSessionId ? await this.resolveSessionCwd(ctx.sourceSessionId) : deps.cwd;
+    const session = this.sessionParams({ ...ctx, system: sideCallSystem }, [], sideCwd);
+    const fallbackBlocks = decideSync(undefined, o.prompt, "").blocks;
+    // Compaction and ctx.session.generate can fork the primary agy session on opencode-side
+    // when its stored messages are a clean exact prefix of this prompt.
+    let forkCandidate: { sourceAgySessionId: string; deltaBlocks: AcpContentBlock[] } | undefined;
+    if (
+      (ctx.kind === "compaction" || ctx.kind === "generate") &&
+      ctx.sourceSessionId &&
+      !deps.pool.get(ctx.sourceSessionId)?.turn
+    ) {
+      const sourceRecord = await deps.store.get(ctx.sourceSessionId);
+      const authMatches = !sourceRecord?.authKey || sourceRecord.authKey === authKeyOf(auth);
+      if (sourceRecord && authMatches) {
+        const deltaBlocks = decideForkDelta(sourceRecord, o.prompt);
+        if (deltaBlocks) {
+          forkCandidate = { sourceAgySessionId: sourceRecord.agySessionId, deltaBlocks };
+        }
+      }
+    }
     // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
-    for (let attempt = 0; ; attempt++) {
-      const live = await LiveSession.create(this.deps, {
-        key: undefined,
-        fingerprint: "",
-        tools,
-        sideCall: true,
-        session: this.sessionParams({ ...ctx, system: sideCallSystem }, []),
-        auth,
-      });
+    let respawned = false;
+    for (let attempt = 0; attempt <= 1; ) {
+      if (deps.pool.get(SIDE_POOL_KEY)?.dead) await deps.pool.release(SIDE_POOL_KEY);
+      if (o.abortSignal?.aborted) {
+        out.error(o.abortSignal.reason);
+        return;
+      }
+      const reusing = deps.pool.get(SIDE_POOL_KEY)?.config.fingerprint === sideFingerprint;
+      let created = false;
+      const acquired = await waitBounded(
+        deps.pool.acquire(SIDE_POOL_KEY, sideFingerprint, () => {
+          created = true;
+          return LiveSession.create(deps, {
+            key: undefined,
+            fingerprint: sideFingerprint,
+            tools: [],
+            sideCall: true,
+            session,
+            auth,
+            ...(forkCandidate ? { forkFromId: forkCandidate.sourceAgySessionId } : {}),
+          });
+        }),
+        o.abortSignal,
+      );
+      if (acquired.kind !== "done") {
+        if (!reusing) void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
+        out.error(o.abortSignal!.reason);
+        return;
+      }
+      const live = acquired.value;
+      if (!created) {
+        live.config.session = session;
+        const opening = forkCandidate ? live.forkOrOpen(forkCandidate.sourceAgySessionId) : live.openSession();
+        let opened;
+        try {
+          opened = await waitBounded(opening, o.abortSignal);
+        } catch (error) {
+          if (error instanceof JsonRpcError) throw error;
+          const closed = live.dead || live.proc.connectionClosed;
+          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+          else await live.dispose();
+          if (closed && !respawned) {
+            respawned = true;
+            continue;
+          }
+          throw error;
+        }
+        if (opened.kind !== "done") {
+          void opening.catch(() => {});
+          void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
+          out.error(o.abortSignal!.reason);
+          return;
+        }
+      }
+      const usedFork = live.forked && forkCandidate !== undefined;
+      if (forkCandidate && !usedFork) forkCandidate = undefined;
+      const blocks = usedFork ? forkCandidate!.deltaBlocks : fallbackBlocks;
+      const idPrefix = attempt > 0 ? `r${attempt}-` : "";
       let outcome: StepResult;
       try {
-        outcome = await this.step(o, live, blocks, out, attempt === 0);
+        outcome = await this.step(o, live, ctx.modelId, blocks, out, attempt === 0, idPrefix);
       } finally {
-        live.turn?.detachAbort?.();
-        await live.proc.closeSession(live.agySessionId!);
-        await live.dispose();
+        const turn = live.turn;
+        if (turn) {
+          turn.detachAbort?.();
+          if (!turn.settled) {
+            if (turn.aborted === undefined) live.cancelTurn();
+            const settled = await waitBounded(
+              turn.done,
+              undefined,
+              deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS,
+            );
+            if (settled.kind === "timeout") {
+              deps.log("warn", "agy-acp: cancelled side call did not settle in time; restarting agy");
+              if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+              else await live.dispose();
+            }
+          }
+          live.turn = undefined;
+        }
+        if (live.dead) {
+          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
+        } else if (live.agySessionId) {
+          await live.closeSession();
+        }
       }
       if (outcome !== "empty") return;
-      this.deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
+      attempt++;
+      deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
     }
   }
 
@@ -380,107 +600,175 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   private async step(
     o: LanguageModelV3CallOptions,
     live: LiveSession,
+    modelId: string,
     decisionBlocks: AcpContentBlock[],
     out: Out,
     retryEmpty = false,
+    idPrefix = "",
   ): Promise<StepResult> {
+    const priorDeferred = live.takeDeferredBlocks();
+    let pendingBlocks = [...priorDeferred, ...decisionBlocks];
     let last: PromptResult | undefined;
-    if (live.turn) {
-      const settled = await this.drive(o, live, live.turn, out);
-      if (!settled) return;
-      last = settled;
+    let nudged = false;
+    const resumedTurn = live.turn;
+    if (resumedTurn) {
+      const priorDeferredStart =
+        live.record?.deliveredCount !== undefined && live.record.deliveredCount < live.record.messageHashes.length
+          ? live.record.deliveredCount
+          : undefined;
+      const deferredFromIndex =
+        pendingBlocks.length > 0 ? (priorDeferredStart ?? trailingUserStartIndex(o.prompt)) : undefined;
+      const driven = await this.drive(o, live, resumedTurn, out, deferredFromIndex);
+      if (driven.kind !== "settled") {
+        if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
+        else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
+        return;
+      }
+      last = driven.result;
+      const nudge = failedCallsNudge(resumedTurn, driven.result);
+      if (nudge && pendingBlocks.length === 0) {
+        nudged = true;
+        pendingBlocks = [nudge];
+      }
     }
-    const blocks = cleanBlocks([...lateBlocks(live.pending.takeLateResults()), ...decisionBlocks]);
+    const lateResults = live.pending.takeLateResults();
+    const blocks = cleanBlocks([...lateBlocks(lateResults), ...pendingBlocks]);
     if (blocks.length === 0) {
+      if (resumedTurn && !resumedTurn.answered) {
+        await this.markInterrupted(live, resumedTurn.inputHashes);
+        out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
+        return;
+      }
       await this.writeRecord(live, o);
       out.emit({
         type: "finish",
         finishReason: last ? mapStopReason(last.stopReason) : STOP,
-        usage: last ? mapUsage(last.usage) : ZERO_USAGE,
+        usage: last && resumedTurn ? live.reconcileTurnUsage(resumedTurn, last.usage) : ZERO_USAGE,
       });
       return;
     }
-    const turn = live.startTurn(blocks);
-    const result = await this.drive(o, live, turn, out);
-    if (!result) return;
+    const restorePending = () => {
+      if (!live.dead) {
+        if (priorDeferred.length > 0) live.deferBlocks(priorDeferred);
+        if (lateResults.length > 0) live.pending.requeueLateResults(lateResults);
+      }
+    };
+    const nextPrefix = resumedTurn ? `${idPrefix}t${++live.turnSeq}-` : idPrefix;
+    try {
+      if (!(await this.ensureModelBounded(live, modelId, o.abortSignal, out))) {
+        restorePending();
+        return;
+      }
+    } catch (error) {
+      restorePending();
+      throw error;
+    }
+    let turn = live.startTurn(blocks, nextPrefix);
+    if (priorDeferred.length > 0) turn.hasDeferred = true;
+    let driven = await this.drive(o, live, turn, out);
+    if (driven.kind !== "settled") {
+      if (driven.kind === "tool-calls") turn.hasDeferred = false;
+      else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
+      return;
+    }
+    // agy ends the turn after a denied built-in call: continue once so the task does not halt.
+    const nudge = nudged ? undefined : failedCallsNudge(turn, driven.result);
+    if (nudge) {
+      const first = turn;
+      turn = live.startTurn([nudge], `${idPrefix}t${++live.turnSeq}-`);
+      driven = await this.drive(o, live, turn, out);
+      if (driven.kind !== "settled") return;
+      turn.answered ||= first.answered;
+    }
     if (!turn.answered) {
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       if (retryEmpty) return "empty";
       out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
       return;
     }
     await this.writeRecord(live, o);
-    out.emit({ type: "finish", finishReason: mapStopReason(result.stopReason), usage: mapUsage(result.usage) });
+    out.emit({
+      type: "finish",
+      finishReason: mapStopReason(driven.result.stopReason),
+      usage: live.reconcileTurnUsage(turn, driven.result.usage),
+    });
   }
 
   /**
-   * Streams one turn until it settles or yields to OpenCode. Returns the prompt
-   * result when the turn settled normally; otherwise the step was already ended.
+   * Streams one turn until it settles, pauses for OpenCode (`tool-calls` / `detached`),
+   * or ends with an error/abort.
    */
   private async drive(
     o: LanguageModelV3CallOptions,
     live: LiveSession,
     turn: LiveTurn,
     out: Out,
-  ): Promise<PromptResult | undefined> {
+    deferredFromIndex?: number,
+  ): Promise<DriveResult> {
+    const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
+    turn.inputHashes = deferredFromIndex !== undefined ? hashes.slice(0, deferredFromIndex) : hashes;
     turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
     out.onCancel = () => turn.signal.fire();
     const outcome = await this.consume(turn, out);
     out.onCancel = undefined;
     // The reader went away: leave the turn (and its queued parts) for the next call.
-    if (outcome.kind === "detached") return undefined;
+    if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
-      await this.writeRecord(live, o);
-      // agy reports prompt usage only at the end of the turn; usage_update gives the context in use so far.
-      const usage = mapUsage(turn.contextUsed !== undefined ? { inputTokens: turn.contextUsed } : undefined);
+      turn.answered = false;
+      await this.writeRecord(live, o, true, deferredFromIndex);
+      // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
+      // usage_update once and reconcile the residual when the turn settles.
+      const usage = live.takeStepUsage(turn);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
-      return undefined;
+      return { kind: "tool-calls" };
     }
     turn.detachAbort?.();
     if (outcome.kind === "aborted") {
       await turn.interruptWrite;
       out.error(turn.aborted);
-      return undefined;
+      return { kind: "ended" };
     }
     if (outcome.kind === "violation") {
       live.pending.rejectAll(`agy tool ${outcome.toolName} is not allowed`);
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       out.error(
         new AgyAcpError(
           "other",
-          `agy tried to use the built-in tool "${outcome.toolName}", which the google-agy-acp provider does not allow. The turn was cancelled.`,
+          `agy tried to use the built-in tool "${outcome.toolName}", which the google-agy-acp provider does not allow. The turn was cancelled.${
+            outcome.toolName === "read_file" ? " To read a file, use the OpenCode read tool through call_mcp_tool." : ""
+          }`,
         ),
       );
-      return undefined;
+      return { kind: "ended" };
     }
     live.turn = undefined;
     if (turn.settled!.error !== undefined) {
       const error = toAgyError(turn.settled!.error);
-      await this.markInterrupted(live);
+      await this.markInterrupted(live, turn.inputHashes);
       if (error.code === "crash" || live.dead) {
         live.pending.rejectAll(error.message);
         const key = live.config.key;
         if (key !== undefined && this.deps.pool.get(key) === live) await this.deps.pool.release(key);
       }
       out.error(error);
-      return undefined;
+      return { kind: "ended" };
     }
     const limit = turn.mapper.rateLimit;
     if (limit !== undefined) {
-      await this.markInterrupted(live);
-      out.error(
-        new AgyAcpError(
-          "rate_limited",
-          `agy reported ${limit} agy already retried; wait for the quota to reset or switch model.`,
-        ),
-      );
-      return undefined;
+      await this.markInterrupted(live, turn.inputHashes);
+      const detail = /[.!?]$/.test(limit) ? limit : `${limit}.`;
+      const hint = /usage limit reached|quota reached|NON_RETRYABLE_QUOTA_EXCEEDED/i.test(limit)
+        ? "Wait for the quota to reset or switch model."
+        : "agy already retried; wait for the quota to reset or switch model.";
+      out.error(new AgyAcpError("rate_limited", `agy reported ${detail} ${hint}`));
+      return { kind: "ended" };
     }
-    return turn.settled!.result!;
+    live.recordContextUsed(turn.contextUsed);
+    return { kind: "settled", result: turn.settled!.result! };
   }
 
   private async consume(turn: LiveTurn, out: Out): Promise<StepOutcome> {
-    let emitted = false;
+    const emitted: string[] = [];
     for (;;) {
       if (out.closed) return { kind: "detached" };
       while (turn.queue.length > 0) {
@@ -488,10 +776,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         if (ev.kind === "violation") return { kind: "violation", toolName: ev.toolName };
         out.emit(ev.part);
         if (ev.part.type === "text-delta" || ev.part.type === "tool-call") turn.answered = true;
-        if (ev.bridgeCallId) emitted = true;
+        if (ev.bridgeCallId) emitted.push(ev.bridgeCallId);
       }
       if (turn.aborted !== undefined) return { kind: "aborted" };
-      if (emitted) {
+      if (
+        emitted.length > 0 &&
+        (turn.settled || (turn.pendingBridgeParts.size === 0 && emitted.every((id) => turn.parked.has(id))))
+      ) {
         out.emit(...(turn.settled ? turn.mapper.finish() : turn.mapper.flush()));
         return { kind: "tool-calls" };
       }
@@ -507,30 +798,58 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     if (turn.settled || turn.aborted !== undefined) return;
     turn.aborted = reason ?? new Error("Aborted");
     live.cancelTurn();
-    turn.interruptWrite = this.markInterrupted(live);
+    turn.interruptWrite = this.markInterrupted(live, turn.inputHashes);
     turn.signal.fire();
   }
 
-  private async writeRecord(live: LiveSession, o: LanguageModelV3CallOptions): Promise<void> {
+  private async writeRecord(
+    live: LiveSession,
+    o: LanguageModelV3CallOptions,
+    pendingTurn = false,
+    deferredFromIndex?: number,
+  ): Promise<void> {
+    live.needsPendingTurnRecovery = false;
+    live.needsFreshSync = false;
     const key = live.config.key;
     if (key === undefined) return;
+    const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
     live.record = {
       agySessionId: live.agySessionId!,
       fingerprint: live.config.fingerprint,
-      messageHashes: o.prompt.filter((m) => m.role !== "system").map(hashMessage),
+      authKey: authKeyOf(live.config.auth),
+      messageHashes: hashes,
       interrupted: false,
+      ...(pendingTurn
+        ? {
+            pendingTurn: true,
+            deliveredCount: deferredFromIndex !== undefined ? Math.min(deferredFromIndex, hashes.length) : hashes.length,
+          }
+        : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);
   }
 
-  private async markInterrupted(live: LiveSession): Promise<void> {
+  private async markInterrupted(live: LiveSession, submittedHashes?: string[]): Promise<void> {
+    live.needsPendingTurnRecovery = false;
+    live.needsFreshSync = false;
     const key = live.config.key;
     if (key === undefined) return;
+    const prev = live.record;
+    // If unsent steering was deferred in memory, omit `submittedHashes` so a process restart
+    // (which loses `live.deferredBlocks`) falls back to full replay rather than dropping it.
+    const hasDeferredSteering =
+      prev?.deliveredCount !== undefined && prev.deliveredCount < prev.messageHashes.length;
+    const resumable = !hasDeferredSteering && (submittedHashes?.length ?? 0) > 0;
+    const { pendingTurn: _pendingTurn, deliveredCount: _deliveredCount, submittedHashes: _submitted, ...rest } =
+      prev ?? {};
     live.record = {
-      ...(live.record ?? { fingerprint: live.config.fingerprint, messageHashes: [] }),
+      ...rest,
       agySessionId: live.agySessionId!,
+      fingerprint: prev?.fingerprint ?? live.config.fingerprint,
+      messageHashes: prev?.messageHashes ?? [],
       interrupted: true,
+      ...(resumable ? { submittedHashes: submittedHashes! } : {}),
       updatedAt: Date.now(),
     };
     await this.save(key, live.record);
